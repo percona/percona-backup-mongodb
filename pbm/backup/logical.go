@@ -190,6 +190,8 @@ func (b *Backup) doLogical(
 				NSFilter:      nsFilter,
 				DocFilter:     docFilter,
 				ParallelColls: numParallelColls,
+				// nodeConn has the same URI, but its options aren't kept.
+				ReadConcern: b.leadConn.MongoOptions().ReadConcern,
 			})
 			if err != nil {
 				return errors.Wrap(err, "new backup")
