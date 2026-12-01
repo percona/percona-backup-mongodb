@@ -131,6 +131,11 @@ func (s UuidChunkMap) Add(d bson.Raw) {
 
 func (s UuidChunkMap) Selected(d bson.Raw) bool {
 	_, data := d.Lookup("uuid").Binary()
+	return s.ContainsUUID(data)
+}
+
+// ContainsUUID reports whether the given collection UUID was selected.
+func (s UuidChunkMap) ContainsUUID(data []byte) bool {
 	_, ok := s[hex.EncodeToString(data)]
 	return ok
 }

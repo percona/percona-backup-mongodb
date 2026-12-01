@@ -1,0 +1,203 @@
+package oplog
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"testing"
+
+	"github.com/mongodb/mongo-tools/common/bsonutil"
+	"github.com/mongodb/mongo-tools/common/db"
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"github.com/percona/percona-backup-mongodb/pbm/defs"
+	"github.com/percona/percona-backup-mongodb/pbm/errors"
+	"github.com/percona/percona-backup-mongodb/pbm/util"
+)
+
+type routingTestMDB struct {
+	*mdbTestClient
+	chunks    map[bson.ObjectID]bson.Binary
+	lookups   []bson.ObjectID
+	lookupErr error
+}
+
+func (d *routingTestMDB) getChunkUUID(_ context.Context, id bson.ObjectID) (bson.Binary, error) {
+	d.lookups = append(d.lookups, id)
+	return d.chunks[id], d.lookupErr
+}
+
+func (d *routingTestMDB) applyOps(entries []interface{}) error {
+	if err := d.mdbTestClient.applyOps(entries); err != nil {
+		return err
+	}
+	op := entries[0].(db.Oplog)
+	if op.Namespace == defs.ConfigChunksNS && (op.Operation == "i" || op.Operation == "d") {
+		id, _ := bsonutil.FindValueByKey("_id", &op.Object)
+		chunkID := id.(bson.ObjectID)
+		switch op.Operation {
+		case "i":
+			uuid, _ := bsonutil.FindValueByKey("uuid", &op.Object)
+			d.chunks[chunkID] = uuid.(bson.Binary)
+		case "d":
+			delete(d.chunks, chunkID)
+		}
+	}
+	return nil
+}
+
+func TestConfigCollectionsOpSelectedRequiresNamespaceID(t *testing.T) {
+	op := Record{Operation: "u", Namespace: defs.ConfigCollectionsNS}
+	_, err := isConfigCollectionsOpSelected(&op, nil)
+	require.ErrorContains(t, err, "invalid or missing namespace _id")
+
+	op.Query = bson.D{{"_id", "invalid"}}
+	_, err = isConfigCollectionsOpSelected(&op, nil)
+	require.ErrorContains(t, err, "invalid or missing namespace _id")
+
+	op.Query = bson.D{{"_id", "test.unselected"}}
+	selected, err := isConfigCollectionsOpSelected(&op, nil)
+	require.NoError(t, err)
+	require.False(t, selected)
+}
+
+func TestConfigChunksOpSelectedRequiresChunkID(t *testing.T) {
+	mdb := &routingTestMDB{}
+
+	missingID := Record{Operation: "d", Namespace: defs.ConfigChunksNS}
+	_, err := isConfigChunksOpSelected(&missingID, nil, mdb)
+	require.ErrorContains(t, err, "invalid or missing chunk _id")
+
+	wrongIDType := Record{
+		Operation: "u",
+		Namespace: defs.ConfigChunksNS,
+		Query:     bson.D{{"_id", "not-an-object-id"}},
+	}
+	_, err = isConfigChunksOpSelected(&wrongIDType, nil, mdb)
+	require.ErrorContains(t, err, "invalid or missing chunk _id")
+	require.Empty(t, mdb.lookups)
+}
+
+func TestSelectiveRoutingReplaySplitMerge(t *testing.T) {
+	selected := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("selected00000000")}
+	unselected := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("excluded00000000")}
+	first := bson.NewObjectID()
+	second := bson.NewObjectID()
+	other := bson.NewObjectID()
+
+	mdb := &routingTestMDB{
+		mdbTestClient: newMDBTestClient(),
+		chunks:        map[bson.ObjectID]bson.Binary{first: selected, other: unselected},
+	}
+	replay := newOplogRestoreTest(mdb)
+	replay.nodeInfo.SetName = "cfg"
+	replay.nodeInfo.ConfigSvr = 2
+	replay.SetIncludeNS([]string{"test.selected"})
+	replay.txnData = make(map[string]Txn)
+	replay.txnCommit = newCQueue(saveLastDistTxns)
+
+	selectedCollection, err := bson.Marshal(bson.D{{"_id", "test.selected"}, {"uuid", selected}})
+	require.NoError(t, err)
+	replay.routingUUIDs = util.NewUUIDChunkSelector()
+	replay.routingUUIDs.Add(selectedCollection)
+
+	session, err := bson.Marshal(bson.D{{"id", selected}})
+	require.NoError(t, err)
+	splitTxn, mergeTxn := int64(1), int64(2)
+	apply := func(entries ...db.Oplog) {
+		t.Helper()
+		var stream bytes.Buffer
+		for _, entry := range entries {
+			data, err := bson.Marshal(entry)
+			require.NoError(t, err)
+			_, err = stream.Write(data)
+			require.NoError(t, err)
+		}
+		_, err := replay.Apply(io.NopCloser(&stream))
+		require.NoError(t, err)
+	}
+
+	split := db.Oplog{
+		Timestamp: bson.Timestamp{T: 1},
+		Operation: "c",
+		Namespace: "admin.$cmd",
+		LSID:      session,
+		TxnNumber: &splitTxn,
+		Object: bson.D{{"applyOps", []db.Oplog{
+			{
+				Operation: "u",
+				Namespace: defs.ConfigChunksNS,
+				Object:    bson.D{{"_id", first}, {"uuid", selected}, {"shard", "rs1"}},
+				Query:     bson.D{{"_id", first}},
+			},
+			{Operation: "i", Namespace: defs.ConfigChunksNS, Object: bson.D{{"_id", second}, {"uuid", selected}}},
+			{Operation: "i", Namespace: defs.ConfigChunksNS, Object: bson.D{{"_id", other}, {"uuid", unselected}}},
+		}}},
+	}
+	apply(split)
+	require.Len(t, mdb.appliedOps, 2)
+	require.Empty(t, mdb.lookups)
+	require.Equal(t, selected, mdb.chunks[second])
+
+	merge := db.Oplog{
+		Timestamp: bson.Timestamp{T: 2},
+		Operation: "c",
+		Namespace: "admin.$cmd",
+		LSID:      session,
+		TxnNumber: &mergeTxn,
+		Object: bson.D{
+			{"applyOps", []db.Oplog{
+				{
+					Operation: "u",
+					Namespace: defs.ConfigChunksNS,
+					Object:    bson.D{{"$v", 2}, {"diff", bson.D{{"u", bson.D{{"shard", "rs2"}}}}}},
+					Query:     bson.D{{"_id", first}},
+				},
+				{Operation: "d", Namespace: defs.ConfigChunksNS, Object: bson.D{{"_id", second}}},
+				{Operation: "d", Namespace: defs.ConfigChunksNS, Object: bson.D{{"_id", other}}},
+			}},
+			{"prepare", true},
+		},
+	}
+	apply(merge)
+	require.Len(t, mdb.appliedOps, 2)
+	require.Empty(t, mdb.lookups)
+
+	apply(db.Oplog{
+		Timestamp: bson.Timestamp{T: 3},
+		Operation: "c",
+		Namespace: "admin.$cmd",
+		LSID:      session,
+		TxnNumber: &mergeTxn,
+		Object: bson.D{
+			{"commitTransaction", 1},
+			{"commitTimestamp", merge.Timestamp},
+		},
+	})
+	require.Len(t, mdb.appliedOps, 4)
+	require.Equal(t, "u", mdb.appliedOps[2].Operation)
+	require.Equal(t, bson.D{{"_id", first}}, mdb.appliedOps[2].Query)
+	require.Equal(t, "d", mdb.appliedOps[3].Operation)
+	require.Equal(t, bson.D{{"_id", second}}, mdb.appliedOps[3].Object)
+	require.Equal(t, []bson.ObjectID{first, second, other}, mdb.lookups)
+	require.Equal(t, unselected, mdb.chunks[other])
+
+	repeatedDelete := db.Oplog{
+		Timestamp: bson.Timestamp{T: 4},
+		Operation: "d",
+		Namespace: defs.ConfigChunksNS,
+		Object:    bson.D{{"_id", second}},
+	}
+	apply(repeatedDelete)
+	require.Len(t, mdb.appliedOps, 4)
+	require.Equal(t, []bson.ObjectID{first, second, other, second}, mdb.lookups)
+
+	unselectedDelete := repeatedDelete
+	unselectedDelete.Object = bson.D{{"_id", other}}
+	require.False(t, replay.isOpSelected(&unselectedDelete))
+
+	mdb.lookupErr = errors.New("lookup failed")
+	require.NoError(t, replay.handleOp(repeatedDelete))
+	require.Len(t, mdb.appliedOps, 4)
+}

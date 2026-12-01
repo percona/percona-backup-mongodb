@@ -37,6 +37,7 @@ import (
 	pbmidx "github.com/percona/percona-backup-mongodb/pbm/idx"
 	"github.com/percona/percona-backup-mongodb/pbm/restore/phys"
 	"github.com/percona/percona-backup-mongodb/pbm/snapshot"
+	"github.com/percona/percona-backup-mongodb/pbm/util"
 	"github.com/percona/percona-backup-mongodb/pbm/version"
 )
 
@@ -145,6 +146,7 @@ func (c *cloneNS) SetNSPair(nsPair snapshot.CloneNS) {
 // mDBCl represents client interface for MongoDB logic used by OplogRestore
 type mDBCl interface {
 	getUUIDForNS(ctx context.Context, ns string) (bson.Binary, error)
+	getChunkUUID(ctx context.Context, id bson.ObjectID) (bson.Binary, error)
 	ensureCollExists(dbName string) error
 	applyOps(entries []interface{}) error
 	documentExists(ctx context.Context, ns string, id any) (bool, error)
@@ -162,6 +164,7 @@ type OplogRestore struct {
 	excludeNS         *ns.Matcher
 	includeNS         map[string]map[string]bool
 	noUUIDns          *ns.Matcher
+	routingUUIDs      util.UuidChunkMap
 
 	// dist txn prepare entities yet to be committed
 	txnData map[string]Txn
@@ -511,6 +514,21 @@ func (o *OplogRestore) isSelective() bool {
 	return o.includeNS != nil && o.includeNS[""] == nil
 }
 
+func (o *OplogRestore) isSelectiveRoutingOp(oe *Record) bool {
+	if !o.isSelective() || !o.nodeInfo.IsConfigSrv() {
+		return false
+	}
+
+	switch oe.Namespace {
+	case defs.ConfigDatabasesNS:
+		return true
+	case defs.ConfigCollectionsNS, defs.ConfigChunksNS:
+		return o.routingUUIDs != nil
+	default:
+		return false
+	}
+}
+
 // isSelectiveUserOrRoleOp returns true if selective replay is enabled, user/roles should be restored,
 // and user/role operation relates to one of the included namespaces
 func (o *OplogRestore) isSelectiveUserOrRoleOp(oe *Record) bool {
@@ -546,34 +564,6 @@ func (o *OplogRestore) isSelectiveUserOrRoleOp(oe *Record) bool {
 	return false
 }
 
-// isSelectiveConfigDatabasesOp returns true if selective replay is enabled, the current node is config server,
-// and the given oplog entry is both -- from config.databsaes and related to one of the included namespaces.
-func (o *OplogRestore) isSelectiveConfigDatabasesOp(oe *Record) bool {
-	if !o.nodeInfo.IsConfigSrv() || !o.isSelective() {
-		return false
-	}
-
-	if oe.Namespace != defs.ConfigDatabasesNS {
-		return false
-	}
-
-	// create/drop database and movePrimary ops contain o2._id with the database name
-	for _, e := range oe.Query {
-		if e.Key != "_id" {
-			continue
-		}
-
-		d, ok := e.Value.(string)
-		if !ok {
-			return false
-		}
-		_, ok = o.includeNS[d]
-		return ok
-	}
-
-	return false
-}
-
 // isOpSelected will return true if oplog entry passes selection criteria;
 // For non-selective replay all entries will pass, otherwise only operations
 // in included namespaces and allowed operation will be pass. There are
@@ -588,8 +578,8 @@ func (o *OplogRestore) isOpSelected(oe *Record) bool {
 		return true
 	}
 
-	if o.isSelectiveConfigDatabasesOp(oe) {
-		return true
+	if o.isSelectiveRoutingOp(oe) {
+		return o.isRoutingOpSelected(oe)
 	}
 
 	d, c, _ := strings.Cut(oe.Namespace, ".")
@@ -603,8 +593,11 @@ func (o *OplogRestore) isOpSelected(oe *Record) bool {
 	}
 
 	cmd := oe.Object[0].Key
-	if cmd == "applyOps" {
+	switch cmd {
+	case "applyOps":
 		return true // internal ops of applyOps are checked one by one later
+	case "commitTransaction", "abortTransaction":
+		return true // Transaction decisions have no user namespace.
 	}
 	if _, ok := selectedNSSupportedCommands[cmd]; ok {
 		s, _ := oe.Object[0].Value.(string)
@@ -612,6 +605,21 @@ func (o *OplogRestore) isOpSelected(oe *Record) bool {
 	}
 
 	return false
+}
+
+func (o *OplogRestore) isRoutingOpSelected(op *Record) bool {
+	switch op.Namespace {
+	case defs.ConfigDatabasesNS:
+		return isConfigDatabasesOpSelected(op, o.includeNS)
+	case defs.ConfigCollectionsNS:
+		selected, _ := isConfigCollectionsOpSelected(op, o.includeNS)
+		return selected
+	case defs.ConfigChunksNS:
+		selected, _ := isConfigChunksOpSelected(op, o.routingUUIDs, o.mdb)
+		return selected
+	default:
+		return false
+	}
 }
 
 // isOpForCloning returns whether op needs to be processed or not in case of cloning NS.

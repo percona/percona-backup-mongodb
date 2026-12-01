@@ -58,6 +58,10 @@ func (d *mdbTestClient) getUUIDForNS(_ context.Context, _ string) (bson.Binary, 
 	return bson.Binary{Subtype: 0x00, Data: []byte{0x01, 0x02, 0x03}}, nil
 }
 
+func (d *mdbTestClient) getChunkUUID(_ context.Context, _ bson.ObjectID) (bson.Binary, error) {
+	return bson.Binary{}, errors.New("unexpected chunk UUID lookup")
+}
+
 func (d *mdbTestClient) ensureCollExists(_ string) error {
 	return nil
 }
@@ -668,6 +672,20 @@ func TestApplyMissingBucketUpdate(t *testing.T) {
 	var cmdErr mongo.CommandError
 	require.ErrorAs(t, restore.handleNonTxnOp(update), &cmdErr)
 	require.Equal(t, int32(26), cmdErr.Code) // NamespaceNotFound
+}
+
+func TestSelectiveReplaySelectsTransactionDecisions(t *testing.T) {
+	replay := newOplogRestoreTest(newMDBTestClient())
+	replay.SetIncludeNS([]string{"sales.orders"})
+
+	for _, cmd := range []string{"commitTransaction", "abortTransaction"} {
+		op := Record{
+			Operation: "c",
+			Namespace: "admin.$cmd",
+			Object:    bson.D{{cmd, 1}},
+		}
+		require.True(t, replay.isOpSelected(&op), "%s in admin.$cmd", cmd)
+	}
 }
 
 func TestApply(t *testing.T) {
