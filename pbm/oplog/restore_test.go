@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -48,13 +49,18 @@ type mdbTestClient struct {
 	applyOpsInv []map[string]string
 	appliedOps  []db.Oplog
 	applyErr    error
+	// uuids, if set, has the collections' UUIDs by namespace, for lookups.
+	uuids map[string]bson.Binary
 }
 
 func newMDBTestClient() *mdbTestClient {
 	return &mdbTestClient{applyOpsInv: []map[string]string{}}
 }
 
-func (d *mdbTestClient) getUUIDForNS(_ context.Context, _ string) (bson.Binary, error) {
+func (d *mdbTestClient) getUUIDForNS(_ context.Context, ns string) (bson.Binary, error) {
+	if d.uuids != nil {
+		return d.uuids[ns], nil
+	}
 	return bson.Binary{Subtype: 0x00, Data: []byte{0x01, 0x02, 0x03}}, nil
 }
 
@@ -64,6 +70,18 @@ func (d *mdbTestClient) ensureCollExists(_ string) error {
 
 func (d *mdbTestClient) documentExists(_ context.Context, _ string, _ any) (bool, error) {
 	return false, errors.New("unexpected documentExists call")
+}
+
+func (d *mdbTestClient) collectionName(_ context.Context, dbName string, uuid bson.Binary) (string, error) {
+	if d.uuids == nil {
+		return "", errors.New("unexpected collectionName call")
+	}
+	for ns, u := range d.uuids {
+		if coll, ok := strings.CutPrefix(ns, dbName+"."); ok && bytes.Equal(u.Data, uuid.Data) {
+			return coll, nil
+		}
+	}
+	return "", nil
 }
 
 func (d *mdbTestClient) applyOps(entries []interface{}) error {
@@ -1482,6 +1500,7 @@ func TestHandleRenameCollection(t *testing.T) {
 		Key: bson.D{{"old", 1}}, Options: bson.M{"name": "obsolete"},
 	})
 	op := renameOplog("db.metrics", "other.stats")
+	mdb.uuids = map[string]bson.Binary{"db.metrics": *op.UI}
 
 	require.NoError(t, r.handleNonTxnOp(op))
 
@@ -1501,7 +1520,10 @@ func TestFailedRenamePreservesCatalog(t *testing.T) {
 		})
 	}
 
-	err := r.handleNonTxnOp(renameOplog("db.metrics", "db.stats"))
+	op := renameOplog("db.metrics", "db.stats")
+	mdb.uuids = map[string]bson.Binary{"db.metrics": *op.UI, "db.stats": {Subtype: bson.TypeBinaryUUID, Data: []byte{2}}}
+
+	err := r.handleNonTxnOp(op)
 
 	require.ErrorIs(t, err, mdb.applyErr)
 	require.NotNil(t, r.indexCatalog.GetIndex("db", "metrics", "metrics_idx"))
@@ -1572,6 +1594,29 @@ func TestTimeSeriesRenameThenDrop(t *testing.T) {
 	require.Empty(t, r.indexCatalog.BuildGroups(database, temp))
 	require.Empty(t, r.indexCatalog.BuildGroups(database, output))
 	require.Empty(t, r.indexCatalog.Namespaces())
+}
+
+func TestTimeSeriesBucketDropByName(t *testing.T) {
+	// A restore gives time-series buckets new UUIDs, so the drop's UUID doesn't match.
+	const database = "tsdb"
+	mdb := newMDBTestClient()
+	mdb.uuids = map[string]bson.Binary{
+		database + ".system.buckets.ts": {Subtype: bson.TypeBinaryUUID, Data: []byte{9}},
+	}
+	r := newOplogRestoreTest(mdb)
+	r.ver = &db.Version{8, 0, 17}
+	r.indexCatalog = pbmidx.NewCatalog(&version.MongoVersion{Version: []int{8, 0, 17}})
+	r.indexCatalog.AddIndex(database, "system.buckets.ts", &idx.IndexDocument{
+		Key: bson.D{{"meta", int32(1)}}, Options: bson.M{"name": "meta_1"},
+	})
+	require.NotEmpty(t, r.indexCatalog.BuildGroups(database, "ts"))
+
+	sourceUUID := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte{1}}
+	require.NoError(t, r.handleNonTxnOp(db.Oplog{
+		Operation: "c", Namespace: database + ".$cmd", UI: &sourceUUID,
+		Object: bson.D{{"drop", "system.buckets.ts"}},
+	}))
+	require.Empty(t, r.indexCatalog.BuildGroups(database, "ts"))
 }
 
 func renameOplog(from, to string) db.Oplog {
