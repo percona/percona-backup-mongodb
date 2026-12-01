@@ -149,6 +149,7 @@ type mDBCl interface {
 	ensureCollExists(dbName string) error
 	applyOps(entries []interface{}) error
 	documentExists(ctx context.Context, ns string, id any) (bool, error)
+	collectionName(ctx context.Context, dbName string, uuid bson.Binary) (string, error)
 }
 
 // OplogRestore is the oplog applyer
@@ -183,6 +184,17 @@ type OplogRestore struct {
 
 	cloneNS  cloneNS
 	sessUUID string
+
+	// See replay_by_uuid.go. missingColls holds, by UUID, the collections whose
+	// document ops are skipped because no collection has the UUID. renamedColls
+	// maps an op's namespace and UUID to the collection's current namespace, or
+	// to "" if the restore doesn't include that namespace, until the collection
+	// is renamed.
+	// entryTS is the timestamp of the oplog entry being replayed, which ops
+	// nested in an applyOps entry or a transaction don't have themselves.
+	missingColls map[string]*missingColl
+	renamedColls map[string]string
+	entryTS      bson.Timestamp
 
 	usersAndRoles bool
 	log           log.LogEvent
@@ -686,6 +698,17 @@ func (o *OplogRestore) handleOp(oe db.Oplog) error {
 		return nil
 	}
 
+	// Ops nested in an applyOps entry have no timestamp; they keep the entry's.
+	if !oe.Timestamp.IsZero() {
+		o.entryTS = oe.Timestamp
+	}
+	// Before the namespace filters: a selective restore must still see the drop
+	// or rename.
+	if err := o.markMissingCollRemoved(oe); err != nil {
+		return err
+	}
+	o.forgetRenamedColl(&oe)
+
 	if o.isOpExcluded(&oe) || !isOpAllowed(&oe) {
 		return nil
 	}
@@ -1008,6 +1031,8 @@ func (o *OplogRestore) HandleUncommittedTxn(
 				continue
 			}
 
+			// Ops skipped in it are recorded under its commit time.
+			o.entryTS = commits[id]
 			err := o.applyTxn(id)
 			if err != nil {
 				return partial, uncommitted, errors.Wrapf(err, "applying uncommitted txn %s", id)
@@ -1113,8 +1138,8 @@ func (o *OplogRestore) handleNonTxnOp(op db.Oplog) error {
 	o.cloneEntry(&op)
 
 	dbName, collName, _ := strings.Cut(op.Namespace, ".")
-	var rename bool
-	var renameFrom, renameTo options.Namespace
+	var rename, renameFromLive bool
+	var renameFrom, renameTo, renameSrc options.Namespace
 	if op.Operation == "c" {
 		if len(op.Object) == 0 {
 			return errors.Errorf("empty object value for op: %v", op)
@@ -1132,6 +1157,10 @@ func (o *OplogRestore) handleNonTxnOp(op db.Oplog) error {
 			renameFrom.DB, renameFrom.Collection, _ = strings.Cut(from, ".")
 			renameTo.DB, renameTo.Collection, _ = strings.Cut(to, ".")
 			rename = true
+			renameSrc, renameFromLive, err = o.renameSource(&op, renameFrom, renameTo)
+			if err != nil {
+				return err
+			}
 
 		case "commitIndexBuild":
 			// commitIndexBuild was introduced in 4.4, one "commitIndexBuild" command can contain several
@@ -1173,7 +1202,13 @@ func (o *OplogRestore) handleNonTxnOp(op db.Oplog) error {
 			if !ok {
 				return errors.Errorf("could not parse collection name from op: %v", op)
 			}
-			o.indexCatalog.DropCollection(dbName, collName)
+			drops, err := o.dropsFromCatalog(&op, dbName, collName)
+			if err != nil {
+				return err
+			}
+			if drops {
+				o.indexCatalog.DropCollection(dbName, collName)
+			}
 
 		case "applyOps":
 			rawOps, ok := op.Object[0].Value.(bson.A)
@@ -1274,6 +1309,10 @@ func (o *OplogRestore) handleNonTxnOp(op db.Oplog) error {
 
 	}
 
+	if o.resolveKnownColl(&op) {
+		return nil
+	}
+
 	err = o.mdb.applyOps([]interface{}{op})
 	if err != nil {
 		// TTL can delete a bucket during the dump, leaving updates without their pre-image.
@@ -1300,11 +1339,21 @@ func (o *OplogRestore) handleNonTxnOp(op db.Oplog) error {
 		}
 
 		opb, errm := json.Marshal(op)
-		return errors.Wrapf(err, "op: %s | merr %v", opb, errm)
+		err = errors.Wrapf(err, "op: %s | merr %v", opb, errm)
+
+		done, lookupErr := o.handleFailedDocOp(op, err)
+		if lookupErr != nil {
+			return lookupErr
+		}
+		if done {
+			return nil
+		}
+
+		return err
 	}
 
 	if rename {
-		o.indexCatalog.RenameCollection(renameFrom.DB, renameFrom.Collection, renameTo.DB, renameTo.Collection)
+		o.renameInCatalog(renameFrom, renameTo, renameSrc, renameFromLive)
 	}
 
 	if catalogUUID != nil {
