@@ -24,7 +24,6 @@ import (
 	"github.com/percona/percona-backup-mongodb/pbm/storage"
 	"github.com/percona/percona-backup-mongodb/pbm/topo"
 	"github.com/percona/percona-backup-mongodb/pbm/util"
-	"github.com/percona/percona-backup-mongodb/pbm/version"
 )
 
 const namespaceStatsConcurrency = 50
@@ -356,25 +355,14 @@ func copyColl(ctx context.Context, from, to *mongo.Collection, filter any) error
 	return nil
 }
 
-func createBackupChunkSelector(ctx context.Context, m connect.Client, nss []string) (util.ChunkSelector, error) {
-	ver, err := version.GetMongoVersion(ctx, m.MongoClient())
-	if err != nil {
-		return nil, errors.Wrap(err, "get mongo version")
-	}
-
-	var chunkSelector util.ChunkSelector
-	if ver.Major() >= 5 {
-		chunkSelector = util.NewUUIDChunkSelector()
-	} else {
-		chunkSelector = util.NewNSChunkSelector()
-	}
-
+func createBackupChunkSelector(ctx context.Context, m connect.Client, nss []string) (util.UuidChunkMap, error) {
 	cur, err := m.ConfigDatabase().Collection("collections").Find(ctx, bson.D{})
 	if err != nil {
 		return nil, errors.Wrap(err, "query")
 	}
 	defer cur.Close(ctx)
 
+	chunkSelector := util.NewUUIDChunkSelector()
 	selected := util.MakeSelectedPred(nss)
 	for cur.Next(ctx) {
 		ns := cur.Current.Lookup("_id").StringValue()
@@ -401,7 +389,7 @@ func makeConfigsvrNSFilter(nss []string) archive.NSFilterFn {
 	return util.MakeSelectedPred(selected)
 }
 
-func makeConfigsvrDocFilter(nss []string, selector util.ChunkSelector) archive.DocFilterFn {
+func makeConfigsvrDocFilter(nss []string, selector util.UuidChunkMap) archive.DocFilterFn {
 	selectedNS := util.MakeSelectedPred(nss)
 	allowedDBs := make(map[string]bool)
 	for _, ns := range nss {
