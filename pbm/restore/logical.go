@@ -358,8 +358,7 @@ func (r *Restore) Snapshot(
 		return err
 	}
 
-	sysSessionsUUID := ""
-	sysSessionsUUID, err = r.RunSnapshot(ctx, dump, bcp, nss, cloneNS, usersAndRolesOpt)
+	sysSessionsUUID, routingUUIDs, err := r.RunSnapshot(ctx, dump, bcp, nss, cloneNS, usersAndRolesOpt)
 	if err != nil {
 		return err
 	}
@@ -377,6 +376,7 @@ func (r *Restore) Snapshot(
 		nss:           nss,
 		cloudNS:       cloneNS,
 		sessUUID:      sysSessionsUUID,
+		routingUUIDs:  routingUUIDs,
 		usersAndRoles: bool(usersAndRolesOpt),
 	}
 
@@ -527,8 +527,7 @@ func (r *Restore) PITR(
 		return err
 	}
 
-	sysSessionsUUID := ""
-	sysSessionsUUID, err = r.RunSnapshot(ctx, dump, bcp, nss, cloneNS, usersAndRolesOpt)
+	sysSessionsUUID, routingUUIDs, err := r.RunSnapshot(ctx, dump, bcp, nss, cloneNS, usersAndRolesOpt)
 	if err != nil {
 		return err
 	}
@@ -547,6 +546,7 @@ func (r *Restore) PITR(
 		nss:           nss,
 		cloudNS:       cloneNS,
 		sessUUID:      sysSessionsUUID,
+		routingUUIDs:  routingUUIDs,
 		usersAndRoles: bool(usersAndRolesOpt),
 	}
 
@@ -1180,9 +1180,9 @@ func (r *Restore) RunSnapshot(
 	nss []string,
 	cloneNS snapshot.CloneNS,
 	usersAndRolesOpt restoreUsersAndRolesOption,
-) (string, error) {
+) (string, util.UuidChunkMap, error) {
 	if version.IsLegacyArchive(bcp.PBMVersion) {
-		return "", r.restoreLegacyArchive(ctx, dump, bcp)
+		return "", nil, r.restoreLegacyArchive(ctx, dump, bcp)
 	}
 
 	if !util.IsSelective(nss) {
@@ -1233,44 +1233,46 @@ func (r *Restore) RunSnapshot(
 		util.MakeSelectedPred(nss),
 		r.numParallelColls)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	defer rdr.Close()
 
 	sysSessionsUUID := ""
+	var routingUUIDs util.UuidChunkMap
 	if r.nodeInfo.IsConfigSrv() {
 		err = r.snapshot(rdr, cloneNS, true)
 		if err != nil {
-			return "", errors.Wrap(err, "mongorestore")
+			return "", nil, errors.Wrap(err, "mongorestore")
 		}
 
 		if util.IsSelective(nss) {
 			// restore cluster specific configs only
-			if err := r.configsvrSelRestore(ctx, bcp, nss, mapRS); err != nil {
-				return "", err
+			routingUUIDs, err = r.configsvrSelRestore(ctx, bcp, nss, mapRS)
+			if err != nil {
+				return "", nil, err
 			}
 		} else {
 			// full restore on CSRS
 			sysSessionsUUID, err = r.configsvrFullRestore(ctx, bcp, mapRS)
 			if err != nil {
-				return "", err
+				return "", nil, err
 			}
 		}
 	} else {
 		// restore on the RS topo or Shard
 		err = r.snapshot(rdr, cloneNS, false)
 		if err != nil {
-			return "", errors.Wrap(err, "mongorestore")
+			return "", nil, errors.Wrap(err, "mongorestore")
 		}
 	}
 
 	if usersAndRolesOpt {
 		if err := r.restoreUsersAndRoles(ctx, nss); err != nil {
-			return "", errors.Wrap(err, "restoring users and roles")
+			return "", nil, errors.Wrap(err, "restoring users and roles")
 		}
 	}
 
-	return sysSessionsUUID, nil
+	return sysSessionsUUID, routingUUIDs, nil
 }
 
 func (r *Restore) restoreLegacyArchive(

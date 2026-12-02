@@ -32,35 +32,34 @@ func (r *Restore) configsvrSelRestore(
 	bcp *backup.BackupMeta,
 	nss []string,
 	mapRS util.RSMapFunc,
-) error {
+) (util.UuidChunkMap, error) {
 	mapS := util.MakeRSMapFunc(r.sMap)
 	available, err := fetchAvailability(bcp, r.bcpStg)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if available[databasesNS] {
 		if err := r.configsvrRestoreDatabases(ctx, bcp, nss, mapRS, mapS); err != nil {
-			return errors.Wrap(err, "restore config.databases")
+			return nil, errors.Wrap(err, "restore config.databases")
 		}
 	}
 
 	var chunkSelector util.UuidChunkMap
 	if available[collectionsNS] {
-		var err error
 		chunkSelector, err = r.configsvrRestoreCollections(ctx, bcp, nss, mapRS)
 		if err != nil {
-			return errors.Wrap(err, "restore config.collections")
+			return nil, errors.Wrap(err, "restore config.collections")
 		}
 	}
 
 	if available[chunksNS] {
 		if err := r.configsvrRestoreChunks(ctx, bcp, chunkSelector, mapRS, mapS); err != nil {
-			return errors.Wrap(err, "restore config.chunks")
+			return nil, errors.Wrap(err, "restore config.chunks")
 		}
 	}
 
-	return nil
+	return chunkSelector, nil
 }
 
 func fetchAvailability(bcp *backup.BackupMeta, stg storage.Storage) (map[string]bool, error) {
