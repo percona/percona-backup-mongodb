@@ -684,7 +684,9 @@ func TestSelectiveReplaySelectsTransactionDecisions(t *testing.T) {
 			Namespace: "admin.$cmd",
 			Object:    bson.D{{cmd, 1}},
 		}
-		require.True(t, replay.isOpSelected(&op), "%s in admin.$cmd", cmd)
+		selected, err := replay.isOpSelected(&op)
+		require.NoError(t, err)
+		require.True(t, selected, "%s in admin.$cmd", cmd)
 	}
 }
 

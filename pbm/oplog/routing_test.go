@@ -106,7 +106,7 @@ func TestSelectiveRoutingReplaySplitMerge(t *testing.T) {
 	session, err := bson.Marshal(bson.D{{"id", selected}})
 	require.NoError(t, err)
 	splitTxn, mergeTxn := int64(1), int64(2)
-	apply := func(entries ...db.Oplog) {
+	apply := func(entries ...db.Oplog) error {
 		t.Helper()
 		var stream bytes.Buffer
 		for _, entry := range entries {
@@ -116,7 +116,7 @@ func TestSelectiveRoutingReplaySplitMerge(t *testing.T) {
 			require.NoError(t, err)
 		}
 		_, err := replay.Apply(io.NopCloser(&stream))
-		require.NoError(t, err)
+		return err
 	}
 
 	split := db.Oplog{
@@ -136,7 +136,7 @@ func TestSelectiveRoutingReplaySplitMerge(t *testing.T) {
 			{Operation: "i", Namespace: defs.ConfigChunksNS, Object: bson.D{{"_id", other}, {"uuid", unselected}}},
 		}}},
 	}
-	apply(split)
+	require.NoError(t, apply(split))
 	require.Len(t, mdb.appliedOps, 2)
 	require.Empty(t, mdb.lookups)
 	require.Equal(t, selected, mdb.chunks[second])
@@ -161,11 +161,11 @@ func TestSelectiveRoutingReplaySplitMerge(t *testing.T) {
 			{"prepare", true},
 		},
 	}
-	apply(merge)
+	require.NoError(t, apply(merge))
 	require.Len(t, mdb.appliedOps, 2)
 	require.Empty(t, mdb.lookups)
 
-	apply(db.Oplog{
+	commit := db.Oplog{
 		Timestamp: bson.Timestamp{T: 3},
 		Operation: "c",
 		Namespace: "admin.$cmd",
@@ -175,7 +175,8 @@ func TestSelectiveRoutingReplaySplitMerge(t *testing.T) {
 			{"commitTransaction", 1},
 			{"commitTimestamp", merge.Timestamp},
 		},
-	})
+	}
+	require.NoError(t, apply(commit))
 	require.Len(t, mdb.appliedOps, 4)
 	require.Equal(t, "u", mdb.appliedOps[2].Operation)
 	require.Equal(t, bson.D{{"_id", first}}, mdb.appliedOps[2].Query)
@@ -190,15 +191,29 @@ func TestSelectiveRoutingReplaySplitMerge(t *testing.T) {
 		Namespace: defs.ConfigChunksNS,
 		Object:    bson.D{{"_id", second}},
 	}
-	apply(repeatedDelete)
+	require.NoError(t, apply(repeatedDelete))
 	require.Len(t, mdb.appliedOps, 4)
 	require.Equal(t, []bson.ObjectID{first, second, other, second}, mdb.lookups)
 
 	unselectedDelete := repeatedDelete
 	unselectedDelete.Object = bson.D{{"_id", other}}
-	require.False(t, replay.isOpSelected(&unselectedDelete))
+	isSelected, err := replay.isOpSelected(&unselectedDelete)
+	require.NoError(t, err)
+	require.False(t, isSelected)
 
 	mdb.lookupErr = errors.New("lookup failed")
-	require.NoError(t, replay.handleOp(repeatedDelete))
+	require.ErrorIs(t, apply(repeatedDelete), mdb.lookupErr)
+
+	failedTxn := int64(3)
+	merge.TxnNumber = &failedTxn
+	merge.Timestamp = bson.Timestamp{T: 5}
+	require.NoError(t, apply(merge))
+
+	commit.TxnNumber = &failedTxn
+	commit.Timestamp = bson.Timestamp{T: 6}
+	commit.Object = bson.D{{"commitTransaction", 1}, {"commitTimestamp", merge.Timestamp}}
+	err = apply(commit)
+	require.ErrorIs(t, err, mdb.lookupErr)
+	require.ErrorContains(t, err, "applying transaction op")
 	require.Len(t, mdb.appliedOps, 4)
 }

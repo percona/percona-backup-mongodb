@@ -573,13 +573,13 @@ func (o *OplogRestore) isSelectiveUserOrRoleOp(oe *Record) bool {
 // in included namespaces and allowed operation will be pass. There are
 // exceptions to this rule such as user/rele related operations or
 // operations in system collections at config server nodes that are required.
-func (o *OplogRestore) isOpSelected(oe *Record) bool {
+func (o *OplogRestore) isOpSelected(oe *Record) (bool, error) {
 	if !o.isSelective() {
-		return true
+		return true, nil
 	}
 
 	if o.isSelectiveUserOrRoleOp(oe) {
-		return true
+		return true, nil
 	}
 
 	if o.isSelectiveRoutingOp(oe) {
@@ -589,40 +589,38 @@ func (o *OplogRestore) isOpSelected(oe *Record) bool {
 	d, c, _ := strings.Cut(oe.Namespace, ".")
 	colls := o.includeNS[d]
 	if colls[""] || colls[c] {
-		return true
+		return true, nil
 	}
 
 	if oe.Operation != "c" || c != "$cmd" {
-		return false
+		return false, nil
 	}
 
 	cmd := oe.Object[0].Key
 	switch cmd {
 	case "applyOps":
-		return true // internal ops of applyOps are checked one by one later
+		return true, nil // internal ops of applyOps are checked one by one later
 	case "commitTransaction", "abortTransaction":
-		return true // Transaction decisions have no user namespace.
+		return true, nil // Transaction decisions have no user namespace.
 	}
 	if _, ok := selectedNSSupportedCommands[cmd]; ok {
 		s, _ := oe.Object[0].Value.(string)
-		return colls[s]
+		return colls[s], nil
 	}
 
-	return false
+	return false, nil
 }
 
-func (o *OplogRestore) isRoutingOpSelected(op *Record) bool {
+func (o *OplogRestore) isRoutingOpSelected(op *Record) (bool, error) {
 	switch op.Namespace {
 	case defs.ConfigDatabasesNS:
-		return isConfigDatabasesOpSelected(op, o.includeNS)
+		return isConfigDatabasesOpSelected(op, o.includeNS), nil
 	case defs.ConfigCollectionsNS:
-		selected, _ := isConfigCollectionsOpSelected(op, o.includeNS)
-		return selected
+		return isConfigCollectionsOpSelected(op, o.includeNS)
 	case defs.ConfigChunksNS:
-		selected, _ := isConfigChunksOpSelected(op, o.routingUUIDs, o.mdb)
-		return selected
+		return isConfigChunksOpSelected(op, o.routingUUIDs, o.mdb)
 	default:
-		return false
+		return false, nil
 	}
 }
 
@@ -721,9 +719,15 @@ func (o *OplogRestore) handleOp(oe db.Oplog) error {
 		return nil
 	}
 
-	if o.isOpExcluded(&oe) || !isOpAllowed(&oe) ||
-		!o.isOpSelected(&oe) || !o.isOpForCloning(&oe) ||
-		isSessionRoutingOpExcluded(&oe, &o.sessUUID) {
+	if o.isOpExcluded(&oe) || !isOpAllowed(&oe) {
+		return nil
+	}
+
+	selected, err := o.isOpSelected(&oe)
+	if err != nil {
+		return err
+	}
+	if !selected || !o.isOpForCloning(&oe) || isSessionRoutingOpExcluded(&oe, &o.sessUUID) {
 		return nil
 	}
 
@@ -1088,9 +1092,15 @@ func (o *OplogRestore) cloneEntry(op *db.Oplog) {
 func (o *OplogRestore) handleNonTxnOp(op db.Oplog) error {
 	// have to handle it here one more time because before the op gets thru
 	// txnBuffer its namespace is `collection.$cmd` instead of the real one
-	if o.isOpExcluded(&op) || !isOpAllowed(&op) ||
-		!o.isOpSelected(&op) || !o.isOpForCloning(&op) ||
-		isSessionRoutingOpExcluded(&op, &o.sessUUID) {
+	if o.isOpExcluded(&op) || !isOpAllowed(&op) {
+		return nil
+	}
+
+	selected, err := o.isOpSelected(&op)
+	if err != nil {
+		return err
+	}
+	if !selected || !o.isOpForCloning(&op) || isSessionRoutingOpExcluded(&op, &o.sessUUID) {
 		return nil
 	}
 
@@ -1098,7 +1108,7 @@ func (o *OplogRestore) handleNonTxnOp(op db.Oplog) error {
 		return err
 	}
 
-	op, err := o.filterUUIDs(op)
+	op, err = o.filterUUIDs(op)
 	if err != nil {
 		return errors.Wrap(err, "filtering UUIDs from oplog")
 	}
