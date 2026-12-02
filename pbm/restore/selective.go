@@ -16,7 +16,6 @@ import (
 	"github.com/percona/percona-backup-mongodb/pbm/errors"
 	"github.com/percona/percona-backup-mongodb/pbm/storage"
 	"github.com/percona/percona-backup-mongodb/pbm/util"
-	"github.com/percona/percona-backup-mongodb/pbm/version"
 )
 
 const (
@@ -46,7 +45,7 @@ func (r *Restore) configsvrSelRestore(
 		}
 	}
 
-	var chunkSelector util.ChunkSelector
+	var chunkSelector util.UuidChunkMap
 	if available[collectionsNS] {
 		var err error
 		chunkSelector, err = r.configsvrRestoreCollections(ctx, bcp, nss, mapRS)
@@ -198,19 +197,7 @@ func (r *Restore) configsvrRestoreCollections(
 	bcp *backup.BackupMeta,
 	nss []string,
 	mapRS util.RSMapFunc,
-) (util.ChunkSelector, error) {
-	ver, err := version.GetMongoVersion(ctx, r.nodeConn)
-	if err != nil {
-		return nil, errors.Wrap(err, "get mongo version")
-	}
-
-	var chunkSelector util.ChunkSelector
-	if ver.Major() >= 5 {
-		chunkSelector = util.NewUUIDChunkSelector()
-	} else {
-		chunkSelector = util.NewNSChunkSelector()
-	}
-
+) (util.UuidChunkMap, error) {
 	filepath := path.Join(bcp.Name, mapRS(r.brief.SetName), "config.collections"+bcp.Compression.Suffix())
 	rdr, err := r.bcpStg.SourceReader(filepath)
 	if err != nil {
@@ -223,6 +210,7 @@ func (r *Restore) configsvrRestoreCollections(
 		return nil, err
 	}
 
+	chunkSelector := util.NewUUIDChunkSelector()
 	selected := util.MakeSelectedPred(nss)
 
 	models := []mongo.WriteModel{}
@@ -273,7 +261,7 @@ func (r *Restore) configsvrRestoreCollections(
 func (r *Restore) configsvrRestoreChunks(
 	ctx context.Context,
 	bcp *backup.BackupMeta,
-	selector util.ChunkSelector,
+	selector util.UuidChunkMap,
 	mapRS,
 	mapS util.RSMapFunc,
 ) error {

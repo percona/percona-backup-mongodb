@@ -117,57 +117,25 @@ func MakeDBMatchFilter(namespaces []string) bson.M {
 	return bson.M{"db": bson.M{"$in": list}}
 }
 
-type ChunkSelector interface {
-	Add(bson.Raw)
-	Selected(bson.Raw) bool
+// UuidChunkMap selects chunks by their collection UUIDs.
+type UuidChunkMap map[string]struct{}
 
-	BuildFilter() bson.D
+func NewUUIDChunkSelector() UuidChunkMap {
+	return make(UuidChunkMap)
 }
 
-type nsChunkMap map[string]struct{}
-
-func NewNSChunkSelector() nsChunkMap {
-	return make(nsChunkMap)
-}
-
-func (s nsChunkMap) Add(d bson.Raw) {
-	ns := d.Lookup("_id").StringValue()
-	s[ns] = struct{}{}
-}
-
-func (s nsChunkMap) Selected(d bson.Raw) bool {
-	ns := d.Lookup("ns").StringValue()
-	_, ok := s[ns]
-	return ok
-}
-
-func (s nsChunkMap) BuildFilter() bson.D {
-	nss := make([]string, 0, len(s))
-	for ns := range s {
-		nss = append(nss, ns)
-	}
-
-	return bson.D{{"ns", bson.M{"$in": nss}}}
-}
-
-type uuidChunkMap map[string]struct{}
-
-func NewUUIDChunkSelector() uuidChunkMap {
-	return make(uuidChunkMap)
-}
-
-func (s uuidChunkMap) Add(d bson.Raw) {
+func (s UuidChunkMap) Add(d bson.Raw) {
 	_, data := d.Lookup("uuid").Binary()
 	s[hex.EncodeToString(data)] = struct{}{}
 }
 
-func (s uuidChunkMap) Selected(d bson.Raw) bool {
+func (s UuidChunkMap) Selected(d bson.Raw) bool {
 	_, data := d.Lookup("uuid").Binary()
 	_, ok := s[hex.EncodeToString(data)]
 	return ok
 }
 
-func (s uuidChunkMap) BuildFilter() bson.D {
+func (s UuidChunkMap) BuildFilter() bson.D {
 	uuids := make([]bson.Binary, 0, len(s))
 	for ns := range s {
 		data, _ := hex.DecodeString(ns)
