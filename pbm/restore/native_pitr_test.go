@@ -453,3 +453,51 @@ func TestNativePITRChunkShortRead(t *testing.T) {
 		t.Fatalf("object cut at a block boundary: want a short read error, got %v", err)
 	}
 }
+
+func TestNativeReplayApplied(t *testing.T) {
+	// log lines as mongod 7.0 writes them
+	const (
+		other = `{"t":{"$date":"2026-12-03T13:00:00.000+00:00"},"s":"I","c":"REPL","id":21546,` +
+			`"ctx":"initandlisten","msg":"Recovering from an unstable checkpoint","attr":{}}`
+		noop = `{"t":{"$date":"2026-12-03T13:00:00.000+00:00"},"s":"I","c":"REPL","id":21547,` +
+			`"ctx":"initandlisten","msg":"No oplog entries to apply for recovery. appliedThrough is null"}`
+		done = `{"t":{"$date":"2026-12-03T13:00:01.000+00:00"},"s":"I","c":"REPL","id":21536,` +
+			`"ctx":"initandlisten","msg":"Completed oplog application for recovery","attr":{"numOpsApplied":4111,` +
+			`"numBatches":10,"applyThroughOpTime":{"ts":{"$timestamp":{"t":1796305246,"i":2025}},"t":2}}}`
+	)
+	top := nts(1796305246, 2025)
+
+	cases := []struct {
+		name    string
+		lines   []string
+		top     bson.Timestamp
+		wantOps int64
+		wantErr bool
+	}{
+		{"applied up to top", []string{other, done}, top, 4111, false},
+		{"applied short of top", []string{other, done}, nts(1796305246, 2026), 0, true},
+		{"nothing applied", []string{other, noop}, top, 0, true},
+		{"not json", []string{"garbage", done}, top, 4111, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logpath := filepath.Join(t.TempDir(), "mongod.log")
+			if err := os.WriteFile(logpath, []byte(strings.Join(tc.lines, "\n")+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ops, err := nativeReplayApplied(logpath, tc.top)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if ops != tc.wantOps {
+				t.Fatalf("ops %d, want %d", ops, tc.wantOps)
+			}
+		})
+	}
+}

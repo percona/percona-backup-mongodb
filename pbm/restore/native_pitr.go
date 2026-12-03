@@ -12,8 +12,11 @@ package restore
 // which OplogEntryBase allows.
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"io"
+	"os"
 	"path"
 	"sort"
 	"time"
@@ -40,6 +43,177 @@ const (
 	nativePITRMaxEntrySize = db.MaxBSONSize + 16*1024
 	nativePITRProgressFreq = 30 * time.Second
 )
+
+// replayNativePITR applies PITR from restoreTS up to nativePITRTS with
+// mongod's native oplog applier. It runs instead of replayPITROnStandalone,
+// after recoverStandaloneFromOplog has left the node consistent at restoreTS
+// with an unstable checkpoint:
+//   - on a standalone mongod, the PITR entries in (restoreTS, nativePITRTS]
+//     are appended to the oplog and appliedThrough is set to restoreTS
+//   - mongod restarts with recoverFromOplogAsStandalone and
+//     startupRecoveryForRestore, so startup recovery applies the oplog from
+//     appliedThrough up to its top
+//
+// Without appliedThrough, recovery from an unstable checkpoint finds nothing to
+// apply and mongod starts as is, so the replay is confirmed in mongod's log.
+func (r *PhysRestore) replayNativePITR() error {
+	if r.nativePITRTS.Compare(r.restoreTS) <= 0 {
+		return errors.Errorf("native pitr: PITR time %v is not after the snapshot's restore time %v",
+			r.nativePITRTS, r.restoreTS)
+	}
+
+	opts := []string{"--dbpath", r.dbpath,
+		"--setParameter", "disableLogicalSessionCacheRefresh=true",
+		"--setParameter", "takeUnstableCheckpointOnShutdown=true",
+		// don't log every oplog insert batch as a slow op
+		"--slowms", "100000"}
+	if r.nativeBigDocs {
+		// oplog entries may be larger than the user document limit
+		opts = append(opts, "--setParameter", "allowDocumentsGreaterThanMaxUserSize=true")
+	}
+	err := r.startMongo(opts...)
+	if err != nil {
+		return errors.Wrap(err, "start mongo")
+	}
+
+	logpath := path.Join(r.dbpath, internalMongodLog)
+	c, err := r.tryConnNative(r.tmpPort, logpath, false)
+	if err != nil {
+		return errors.Wrap(err, "connect to mongo")
+	}
+
+	top, err := r.prepareNativePITR(context.Background(), c)
+	if err != nil {
+		// don't leave the tmp mongod running on the datadir
+		if serr := shutdownImpl(c, r.dbpath, true, r.tmpPort, r.mongodShutdownTimeout()); serr != nil {
+			r.log.Warning("native pitr: shut down mongod after the failed load: %v", serr)
+		}
+		return err
+	}
+	err = r.shutdown(c)
+	if err != nil {
+		return err
+	}
+	if top == r.restoreTS {
+		r.log.Info("native pitr: no oplog entries in (%v, %v], nothing to replay", r.restoreTS, r.nativePITRTS)
+		return nil
+	}
+
+	err = r.startMongo("--dbpath", r.dbpath,
+		"--setParameter", "recoverFromOplogAsStandalone=true",
+		"--setParameter", "takeUnstableCheckpointOnShutdown=true",
+		// take unstable checkpoints while recovering instead of pinning
+		// history: keeps cache pressure down and lets a restart resume
+		"--setParameter", "startupRecoveryForRestore=true",
+		// the applier logs every op slower than slowms
+		"--slowms", "100000")
+	if err != nil {
+		return errors.Wrap(err, "start mongo")
+	}
+
+	// a non-fatal E line during hours of replay must not fail the restore
+	c, err = r.tryConnNative(r.tmpPort, logpath, true)
+	if err != nil {
+		return errors.Wrap(err, "connect to mongo")
+	}
+
+	ops, err := nativeReplayApplied(logpath, top)
+	if err != nil {
+		if serr := shutdownImpl(c, r.dbpath, true, r.tmpPort, r.mongodShutdownTimeout()); serr != nil {
+			r.log.Warning("native pitr: shut down mongod after the failed replay check: %v", serr)
+		}
+		return errors.Wrap(err, "native pitr")
+	}
+	r.log.Info("native pitr: replayed %d oplog entries up to %v", ops, top)
+
+	return r.shutdown(c)
+}
+
+// prepareNativePITR appends the PITR entries in (restoreTS, nativePITRTS] to
+// the oplog and points appliedThrough at restoreTS. It returns the oplog top
+// after the load.
+func (r *PhysRestore) prepareNativePITR(ctx context.Context, c *mongo.Client) (bson.Timestamp, error) {
+	oplogColl := c.Database("local").Collection("oplog.rs")
+	topRaw, top, err := oplogEdgeEntry(ctx, oplogColl, -1)
+	if err != nil {
+		return top, err
+	}
+	if top != r.restoreTS {
+		return top, errors.Errorf("native pitr: oplog top %v doesn't match the restore time %v", top, r.restoreTS)
+	}
+	term, ok := topRaw.Lookup("t").Int64OK()
+	if !ok {
+		return top, errors.Errorf("native pitr: oplog top %v has no term", top)
+	}
+
+	err = r.loadNativePITR(ctx, c, r.restoreTS, r.nativePITRTS)
+	if err != nil {
+		return top, err
+	}
+	_, newTop, err := oplogEdgeEntry(ctx, oplogColl, -1)
+	if err != nil || newTop == r.restoreTS {
+		return newTop, err
+	}
+
+	res, err := c.Database("local").Collection("replset.minvalid").UpdateOne(ctx, bson.D{},
+		bson.D{{"$set", bson.D{{"begin", bson.D{{"ts", r.restoreTS}, {"t", term}}}}}})
+	if err != nil {
+		return newTop, errors.Wrap(err, "native pitr: set appliedThrough")
+	}
+	if res.MatchedCount != 1 {
+		return newTop, errors.New("native pitr: set appliedThrough: no replset.minvalid document")
+	}
+	r.log.Debug("native pitr: appliedThrough %v (term %d)", r.restoreTS, term)
+
+	return newTop, nil
+}
+
+// nativeReplayApplied checks mongod's log for the end of the startup recovery
+// oplog application (id 21536) reaching `top`, and returns the number of ops
+// applied. mongod writes a new log file on each start during the restore.
+func nativeReplayApplied(logpath string, top bson.Timestamp) (int64, error) {
+	f, err := os.Open(logpath)
+	if err != nil {
+		return 0, errors.Wrap(err, "open mongod log")
+	}
+	defer f.Close()
+
+	type mlog struct {
+		ID   int `json:"id"`
+		Attr struct {
+			NumOpsApplied      int64 `json:"numOpsApplied"`
+			ApplyThroughOpTime struct {
+				TS struct {
+					Timestamp struct {
+						T uint32 `json:"t"`
+						I uint32 `json:"i"`
+					} `json:"$timestamp"`
+				} `json:"ts"`
+			} `json:"applyThroughOpTime"`
+		} `json:"attr"`
+	}
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 16<<20)
+	for sc.Scan() {
+		var m mlog
+		if json.Unmarshal(sc.Bytes(), &m) != nil || m.ID != 21536 {
+			continue
+		}
+		at := m.Attr.ApplyThroughOpTime.TS.Timestamp
+		applied := bson.Timestamp{T: at.T, I: at.I}
+		if applied != top {
+			return m.Attr.NumOpsApplied, errors.Errorf("mongod applied the oplog up to %v, expected %v", applied, top)
+		}
+		return m.Attr.NumOpsApplied, nil
+	}
+	if err := sc.Err(); err != nil {
+		return 0, errors.Wrap(err, "read mongod log")
+	}
+
+	return 0, errors.Errorf("mongod didn't replay the oplog up to %v (no completed oplog application in %s)",
+		top, logpath)
+}
 
 type nativePITRChunk struct {
 	fname string // full path on the storage

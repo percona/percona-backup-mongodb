@@ -1547,7 +1547,14 @@ func (r *PhysRestore) patchSysData(
 		return errors.Wrap(err, "recover oplog as standalone")
 	}
 
-	if !pitr.IsZero() {
+	switch {
+	case r.nativePITR:
+		l.Info("replaying PITR natively")
+		err = r.replayNativePITR()
+		if err != nil {
+			return errors.Wrap(err, "replay pitr oplog natively")
+		}
+	case !pitr.IsZero():
 		l.Info("replaying PITR")
 		err = r.replayPITROnStandalone(r.bcp.LastWriteTS, pitr, oplogRanges, stats)
 		if err != nil {
@@ -1998,24 +2005,14 @@ func shutdownImpl(c *mongo.Client, dbpath string, force bool, port int, timeout 
 }
 
 func (r *PhysRestore) recoverStandaloneFromOplog() error {
-	opts := []string{"--dbpath", r.dbpath,
+	err := r.startMongo("--dbpath", r.dbpath,
 		"--setParameter", "recoverFromOplogAsStandalone=true",
-		"--setParameter", "takeUnstableCheckpointOnShutdown=true"}
-	if r.nativePITR {
-		// take unstable checkpoints while recovering instead of pinning
-		// history since the stable timestamp: keeps cache pressure down and
-		// lets a restart resume when the whole PITR window is replayed
-		opts = append(opts, "--setParameter", "startupRecoveryForRestore=true",
-			// the applier logs every op slower than slowms
-			"--slowms", "100000")
-	}
-	err := r.startMongo(opts...)
+		"--setParameter", "takeUnstableCheckpointOnShutdown=true")
 	if err != nil {
 		return errors.Wrap(err, "start mongo")
 	}
 
-	// a non-fatal E line during hours of replay must not fail the restore
-	c, err := r.tryConnNative(r.tmpPort, path.Join(r.dbpath, internalMongodLog), r.nativePITR)
+	c, err := tryConn(r.tmpPort, path.Join(r.dbpath, internalMongodLog))
 	if err != nil {
 		return errors.Wrap(err, "connect to mongo")
 	}

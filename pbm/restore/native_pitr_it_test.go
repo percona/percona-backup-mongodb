@@ -30,9 +30,9 @@ import (
 //	NATIVE_PITR_IT=1 go test -mod=vendor ./pbm/restore -bench=NONE -run NativePITRIntegration -v
 //
 // snapshot a 1-node replset -> write a PITR window (txn, DDL, big doc) ->
-// write it as PITR chunks -> on the snapshot: phase 1 restores it to its own
-// top (prepareData's edits + recovery), phase 2 appends the window with
-// loadNativePITR and replays it natively -> dbHash must match the source.
+// write it as PITR chunks -> on the snapshot: prepareData,
+// recoverStandaloneFromOplog and replayNativePITR -> dbHash must match the
+// source.
 func TestNativePITRIntegration(t *testing.T) {
 	if os.Getenv("NATIVE_PITR_IT") == "" {
 		t.Skip("set NATIVE_PITR_IT=1 to run against mongod from $PATH")
@@ -57,7 +57,6 @@ func TestNativePITRIntegration(t *testing.T) {
 		}
 	}
 	top := oplogEdge(t, lc, -1)
-	topTerm := oplogEdgeTerm(t, lc)
 	stopMongod(t, lc, live)
 	if out, err := exec.Command("cp", "-a", live, snap).CombinedOutput(); err != nil {
 		t.Fatalf("copy snapshot: %v %s", err, out)
@@ -121,63 +120,37 @@ func TestNativePITRIntegration(t *testing.T) {
 	writeChunk(t, stg, entries[mid:], false)
 	stopMongod(t, lc, live)
 
-	// phase 1: prepareData's edits restoring the snapshot to its own top,
-	// then recovery as standalone
-	startMongod(t, snapPort, snap, "--setParameter", "disableLogicalSessionCacheRefresh=true")
-	sc := connectMongod(t, snapPort)
-	lcl := sc.Database("local")
-	for _, c := range []string{"replset.minvalid", "replset.oplogTruncateAfterPoint", "replset.election", "system.replset"} {
-		mustDo(t, func() error { _, err := lcl.Collection(c).DeleteMany(ctx, bson.D{}); return err })
-	}
-	mustDo(t, func() error {
-		_, err := lcl.Collection("replset.minvalid").InsertOne(ctx,
-			bson.M{"_id": bson.NewObjectID(), "t": -1, "ts": bson.Timestamp{T: 0, I: 1}})
-		return err
-	})
-	mustDo(t, func() error {
-		_, err := lcl.Collection("replset.oplogTruncateAfterPoint").InsertOne(ctx,
-			bson.M{"_id": "oplogTruncateAfterPoint", "oplogTruncateAfterPoint": top})
-		return err
-	})
-	stopMongod(t, sc, snap)
-	startMongod(t, snapPort, snap,
-		"--setParameter", "recoverFromOplogAsStandalone=true",
-		"--setParameter", "takeUnstableCheckpointOnShutdown=true")
-	sc = connectMongod(t, snapPort)
-	stopMongod(t, sc, snap)
-
-	// phase 2: append (top, target] and point appliedThrough at top, so the
-	// next recovery replays the window from the unstable checkpoint
-	startMongod(t, snapPort, snap,
-		"--setParameter", "disableLogicalSessionCacheRefresh=true",
-		"--setParameter", "allowDocumentsGreaterThanMaxUserSize=true",
-		"--slowms", "100000")
-	sc = connectMongod(t, snapPort)
+	// phase 1 restores the snapshot to its own top (prepareData +
+	// recoverStandaloneFromOplog), phase 2 replays (top, target] natively
 	r := &PhysRestore{
-		stg:      stg,
-		log:      log.DiscardEvent,
-		nodeInfo: &topo.NodeInfo{SetName: "rs01"},
+		stg:           stg,
+		log:           log.DiscardEvent,
+		nodeInfo:      &topo.NodeInfo{SetName: "rs01"},
+		dbpath:        snap,
+		tmpPort:       snapPort,
+		mongod:        "mongod",
+		restoreTS:     top,
+		nativePITR:    true,
+		nativePITRTS:  target,
+		nativeBigDocs: true,
 	}
-	if err := r.loadNativePITR(ctx, sc, top, target); err != nil {
-		t.Fatalf("loadNativePITR: %v", err)
+	if err := r.setTmpConf(nil); err != nil {
+		t.Fatal(err)
 	}
-	if got := oplogEdge(t, sc, -1); got != target {
-		t.Fatalf("oplog top %v, want %v", got, target)
+	defer r.rmTmpConf()
+	if err := r.prepareData(); err != nil {
+		t.Fatalf("prepareData: %v", err)
 	}
-	mustDo(t, func() error {
-		_, err := sc.Database("local").Collection("replset.minvalid").UpdateOne(ctx, bson.D{},
-			bson.D{{"$set", bson.D{{"begin", bson.D{{"ts", top}, {"t", topTerm}}}}}})
-		return err
-	})
-	t.Logf("snapshot top %v, target %v: loaded", top, target)
-	stopMongod(t, sc, snap)
+	if err := r.recoverStandaloneFromOplog(); err != nil {
+		t.Fatalf("recoverStandaloneFromOplog: %v", err)
+	}
+	if err := r.replayNativePITR(); err != nil {
+		t.Fatalf("replayNativePITR: %v", err)
+	}
+	t.Logf("snapshot top %v, target %v: replayed", top, target)
 
-	startMongod(t, snapPort, snap,
-		"--setParameter", "recoverFromOplogAsStandalone=true",
-		"--setParameter", "takeUnstableCheckpointOnShutdown=true",
-		"--setParameter", "startupRecoveryForRestore=true",
-		"--slowms", "100000")
-	sc = connectMongod(t, snapPort)
+	startMongod(t, snapPort, snap)
+	sc := connectMongod(t, snapPort)
 	var got bson.M
 	if err := sc.Database("t").RunCommand(ctx, bson.D{{"dbHash", 1}}).Decode(&got); err != nil {
 		t.Fatal(err)
@@ -259,21 +232,6 @@ func oplogEdge(t *testing.T, c *mongo.Client, dir int) bson.Timestamp {
 	var ts bson.Timestamp
 	ts.T, ts.I, _ = raw.Lookup("ts").TimestampOK()
 	return ts
-}
-
-// oplogEdgeTerm returns the term of the oplog's last entry.
-func oplogEdgeTerm(t *testing.T, c *mongo.Client) int64 {
-	t.Helper()
-	raw, err := c.Database("local").Collection("oplog.rs").FindOne(context.Background(), bson.D{},
-		options.FindOne().SetSort(bson.D{{"$natural", -1}})).Raw()
-	if err != nil {
-		t.Fatal(err)
-	}
-	term, ok := raw.Lookup("t").Int64OK()
-	if !ok {
-		t.Fatalf("oplog entry without t: %v", raw)
-	}
-	return term
 }
 
 func oplogEntries(t *testing.T, c *mongo.Client) []bson.Raw {
