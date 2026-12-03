@@ -118,8 +118,8 @@ func parseNativePITRChunks(rs string, files []storage.FileInfo, l log.LogEvent) 
 
 // nativePITRPreflight runs while the cluster is still up: it fails the restore
 // before the datadir is touched if the storage has no chunk chain reaching
-// restoreTS, and logs how far back the chain goes (the snapshot's oplog must
-// end within that range).
+// the PITR time, and logs how far back the chain goes (the snapshot's restore
+// time must be within that range).
 func (r *PhysRestore) nativePITRPreflight() error {
 	chunks, err := r.nativePITRChunks()
 	if err != nil {
@@ -129,13 +129,13 @@ func (r *PhysRestore) nativePITRPreflight() error {
 		return errors.New("native pitr: no PITR chunks found on the storage")
 	}
 
-	from := nativePITRCoverage(chunks, r.restoreTS)
-	if _, err := nativePITRChain(chunks, from, r.restoreTS); err != nil {
+	from := nativePITRCoverage(chunks, r.nativePITRTS)
+	if _, err := nativePITRChain(chunks, from, r.nativePITRTS); err != nil {
 		return errors.Wrap(err, "native pitr")
 	}
 
 	r.log.Info("native pitr: %d chunk(s) on the storage, contiguous coverage %v - %v; "+
-		"the snapshot's oplog must end within that range", len(chunks), from, r.restoreTS)
+		"the snapshot's restore time must be within that range", len(chunks), from, r.nativePITRTS)
 	return nil
 }
 

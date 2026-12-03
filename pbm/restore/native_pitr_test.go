@@ -358,6 +358,9 @@ func TestNativePITRExtDumpRoundTrip(t *testing.T) {
 				nativePITR:    native,
 				nativeBigDocs: native,
 			}
+			if native {
+				r.nativePITRTS = nts(200, 2)
+			}
 			if err := r.extDumpFromPhysRestore(&RestoreMeta{Name: name}); err != nil {
 				t.Fatal(err)
 			}
@@ -377,6 +380,9 @@ func TestNativePITRExtDumpRoundTrip(t *testing.T) {
 			}
 			if got.restoreTS != r.restoreTS {
 				t.Errorf("restoreTS %v, want %v", got.restoreTS, r.restoreTS)
+			}
+			if got.nativePITRTS != r.nativePITRTS {
+				t.Errorf("nativePITRTS %v, want %v", got.nativePITRTS, r.nativePITRTS)
 			}
 		})
 	}

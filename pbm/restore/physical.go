@@ -142,6 +142,8 @@ type PhysRestore struct {
 
 	// load the PITR window into the oplog for native replay (external restore)
 	nativePITR bool
+	// PITR time for native replay; the snapshot itself is restored to restoreTS
+	nativePITRTS bson.Timestamp
 	// mongod supports allowDocumentsGreaterThanMaxUserSize (7.0.6+)
 	nativeBigDocs bool
 	// closed when the last mongod started by startMongo exits
@@ -1280,7 +1282,7 @@ func (r *PhysRestore) Snapshot(
 		}
 		r.restoreTS = r.bcp.LastWriteTS
 	}
-	if cmd.ExtTS.T > 0 {
+	if cmd.ExtTS.T > 0 && !cmd.NativePITR {
 		r.restoreTS = cmd.ExtTS
 	}
 	if cmd.External {
@@ -1299,6 +1301,9 @@ func (r *PhysRestore) Snapshot(
 			return errors.New("native pitr is supported for non-sharded replica sets only")
 		}
 		r.nativePITR = true
+		// the snapshot is restored to its own restore time, and PITR is
+		// applied from there up to this time
+		r.nativePITRTS = cmd.ExtTS
 		mv, err := version.GetMongoVersion(ctx, r.node)
 		if err != nil {
 			return errors.Wrap(err, "native pitr: get mongod version")
@@ -3321,8 +3326,9 @@ type extDump struct {
 	RestoreMeta *RestoreMeta
 	LogOrdinal  int
 
-	NativePITR    bool `json:",omitempty"`
-	NativeBigDocs bool `json:",omitempty"`
+	NativePITR    bool           `json:",omitempty"`
+	NativePITRTS  bson.Timestamp `json:",omitzero"`
+	NativeBigDocs bool           `json:",omitempty"`
 }
 
 // extDumpFromPhysRestore creates external restore dump file on the storage.
@@ -3357,6 +3363,7 @@ func (r *PhysRestore) extDumpFromPhysRestore(restoreMeta *RestoreMeta) error {
 		RestoreMeta:        restoreMeta,
 		LogOrdinal:         logOrdinal,
 		NativePITR:         r.nativePITR,
+		NativePITRTS:       r.nativePITRTS,
 		NativeBigDocs:      r.nativeBigDocs,
 	})
 	if err != nil {
@@ -3529,6 +3536,7 @@ func physRestoreFromExtDump(
 		syncPathDataShards: extDump.SyncPathDataShards,
 		rsMap:              extDump.RSMap,
 		nativePITR:         extDump.NativePITR,
+		nativePITRTS:       extDump.NativePITRTS,
 		nativeBigDocs:      extDump.NativeBigDocs,
 	}
 	restoreMeta := extDump.RestoreMeta
