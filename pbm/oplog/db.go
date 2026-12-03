@@ -46,6 +46,22 @@ func (d *mDB) getUUIDForNS(ctx context.Context, ns string) (bson.Binary, error) 
 	return uuid, errors.Wrap(cur.Err(), "list collections cursor")
 }
 
+// collectionName returns the name of the collection in dbName with the given UUID.
+// When there is none, it returns an empty name without an error.
+func (d *mDB) collectionName(ctx context.Context, dbName string, uuid bson.Binary) (string, error) {
+	cur, err := d.m.Database(dbName).ListCollections(ctx, bson.D{{"info.uuid", uuid}})
+	if err != nil {
+		return "", errors.Wrap(err, "list collections")
+	}
+	defer cur.Close(ctx)
+
+	if !cur.Next(ctx) {
+		return "", errors.Wrap(cur.Err(), "list collections cursor")
+	}
+	name, _ := cur.Current.Lookup("name").StringValueOK()
+	return name, nil
+}
+
 // ensureCollExists ensures that the collection exists before "creating" views or timeseries.
 // See PBM-921 for details.
 func (d *mDB) ensureCollExists(dbName string) error {
