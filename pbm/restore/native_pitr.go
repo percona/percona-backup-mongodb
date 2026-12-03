@@ -4,17 +4,14 @@ package restore
 //
 // Instead of replaying the PITR window with applyOps after the restore
 // (`pbm oplog-replay`), the window's oplog entries are appended to the
-// restored node's own local.oplog.rs during prepareData (a standalone mongod,
-// after the datadir cleanup). recoverStandaloneFromOplog then replays them with
-// mongod's native oplog applier (startup recovery) up to restoreTS, the same
-// way it already replays the snapshot's own oplog tail.
+// restored node's own local.oplog.rs on a standalone mongod, and mongod's
+// native oplog applier (startup recovery) replays them.
 //
 // PITR chunks are raw copies of oplog.rs entries (see oplog.OplogBackup), so
 // the entries are inserted unmodified. The server prepends an _id to each one,
 // which OplogEntryBase allows.
 
 import (
-	"bytes"
 	"context"
 	"io"
 	"path"
@@ -42,10 +39,6 @@ const (
 	// internal BSON overhead (BSONObjMaxInternalSize)
 	nativePITRMaxEntrySize = db.MaxBSONSize + 16*1024
 	nativePITRProgressFreq = 30 * time.Second
-	// how far below the snapshot's top the chunks are merged with its oplog
-	nativePITROverlap = 60 * time.Second
-	// oplog holes are entries in flight at the snapshot: a few at most
-	nativePITRMaxHoles = 10000
 )
 
 type nativePITRChunk struct {
@@ -136,28 +129,19 @@ func (r *PhysRestore) nativePITRPreflight() error {
 		return errors.New("native pitr: no PITR chunks found on the storage")
 	}
 
-	from, overlaps := nativePITRCoverage(chunks, r.restoreTS)
+	from := nativePITRCoverage(chunks, r.restoreTS)
 	if _, err := nativePITRChain(chunks, from, r.restoreTS); err != nil {
 		return errors.Wrap(err, "native pitr")
 	}
 
-	// the coverage can reach back well before the snapshot: overlaps there
-	// may not matter. The chain actually loaded is checked in planNativePITR.
-	if len(overlaps) > 0 {
-		r.log.Warning("native pitr: overlapping PITR chunks %s and %s (%d pair(s)): "+
-			"the restore fails if they are in the range it loads; "+
-			"make sure all chunks under this prefix come from the source cluster",
-			overlaps[0][0], overlaps[0][1], len(overlaps))
-	}
 	r.log.Info("native pitr: %d chunk(s) on the storage, contiguous coverage %v - %v; "+
 		"the snapshot's oplog must end within that range", len(chunks), from, r.restoreTS)
 	return nil
 }
 
 // nativePITRCoverage returns the start of the contiguous chunk coverage that
-// reaches `to` (or `to` itself if no chunk covers it) in a single sorted pass,
-// and the pairs of chunks in that range that overlap beyond a shared boundary.
-func nativePITRCoverage(chunks []nativePITRChunk, to bson.Timestamp) (bson.Timestamp, [][2]string) {
+// reaches `to` (or `to` itself if no chunk covers it) in a single sorted pass.
+func nativePITRCoverage(chunks []nativePITRChunk, to bson.Timestamp) bson.Timestamp {
 	sorted := make([]nativePITRChunk, len(chunks))
 	copy(sorted, chunks)
 	sort.Slice(sorted, func(i, j int) bool {
@@ -166,100 +150,18 @@ func nativePITRCoverage(chunks []nativePITRChunk, to bson.Timestamp) (bson.Times
 
 	from := to
 	var segStart, segEnd bson.Timestamp
-	var seg, prev []nativePITRChunk
-	var overlaps [][2]string
 	for i, c := range sorted {
 		if i == 0 || c.start.Compare(segEnd) == 1 {
-			segStart, segEnd, seg = c.start, c.end, nil
+			segStart, segEnd = c.start, c.end
 		} else if c.end.Compare(segEnd) == 1 {
 			segEnd = c.end
 		}
-		seg = append(seg, c)
 		if segStart.Compare(to) <= 0 && segEnd.Compare(to) >= 0 {
-			from, prev = segStart, seg
+			from = segStart
 		}
 	}
 
-	for i := 1; i < len(prev); i++ {
-		if prev[i].start.Compare(prev[i-1].end) == -1 {
-			overlaps = append(overlaps, [2]string{prev[i-1].fname, prev[i].fname})
-		}
-	}
-
-	return from, overlaps
-}
-
-// nativePITRPlan is what loadNativePITR loads: chain covers [from, end],
-// and [from, top] is merged with the snapshot's oplog.
-type nativePITRPlan struct {
-	top, bottom bson.Timestamp // snapshot's oplog
-	from        bson.Timestamp // start of the merged overlap
-	chain       []nativePITRChunk
-}
-
-// planNativePITR checks the PITR chunks against the copied snapshot's oplog.
-// It runs in prepareData before local.* is modified, so if the chunks don't
-// connect to the snapshot the restore fails before the snapshot's replica set
-// metadata is changed.
-// It returns nil if the snapshot's oplog already reaches restoreTS.
-func (r *PhysRestore) planNativePITR(ctx context.Context, c *mongo.Client) (*nativePITRPlan, error) {
-	oplogColl := c.Database("local").Collection("oplog.rs")
-	topRaw, top, err := oplogEdgeEntry(ctx, oplogColl, -1)
-	if err != nil {
-		return nil, err
-	}
-	_, bottom, err := oplogEdgeEntry(ctx, oplogColl, 1)
-	if err != nil {
-		return nil, err
-	}
-	if top.Compare(r.restoreTS) >= 0 {
-		r.log.Info("native pitr: oplog top %v already reaches %v, nothing to load", top, r.restoreTS)
-		return nil, nil
-	}
-
-	chunks, err := r.nativePITRChunks()
-	if err != nil {
-		return nil, err
-	}
-	p, err := nativePITRPlanChain(chunks, top, bottom, r.restoreTS)
-	if err != nil {
-		return nil, errors.Wrap(err, "native pitr")
-	}
-	r.log.Info("native pitr: loading oplog (%v, %v] from %d chunk(s); merging the overlap "+
-		"[%v, %v] with the snapshot oplog (bottom %v, top op %q)",
-		top, r.restoreTS, len(p.chain), p.from, top, bottom, topRaw.Lookup("op").StringValue())
-	return p, nil
-}
-
-// nativePITRPlanChain picks the chunks to load for a snapshot oplog [bottom,
-// top] and a target `end`. The overlap merged with the snapshot oplog starts
-// nativePITROverlap below its top, no earlier than its bottom, and no earlier
-// than where the chunk coverage reaching `end` starts: PITR that began right
-// after the backup has chunks only from about the snapshot's top.
-func nativePITRPlanChain(chunks []nativePITRChunk, top, bottom, end bson.Timestamp) (*nativePITRPlan, error) {
-	covFrom, _ := nativePITRCoverage(chunks, end)
-	if covFrom.Compare(top) == 1 {
-		return nil, errors.Errorf("PITR chunks reaching %v start at %v, after the snapshot oplog top %v: "+
-			"the chunks don't cover the snapshot", end, covFrom, top)
-	}
-
-	from := bson.Timestamp{T: top.T - uint32(nativePITROverlap/time.Second)}
-	if from.Compare(bottom) == -1 {
-		from = bottom
-	}
-	if from.Compare(covFrom) == -1 {
-		from = covFrom
-	}
-
-	chain, err := nativePITRChain(chunks, from, end)
-	if err != nil {
-		return nil, errors.Wrap(err, "snapshot oplog top is not covered by PITR chunks")
-	}
-	if ov := nativePITRChainOverlaps(chain); len(ov) > 0 {
-		return nil, errors.Errorf("overlapping PITR chunks %s and %s", ov[0][0], ov[0][1])
-	}
-
-	return &nativePITRPlan{top: top, bottom: bottom, from: from, chain: chain}, nil
+	return from
 }
 
 // oplogEdgeEntry returns the oplog's last (dir -1) or first (dir 1) entry.
@@ -278,52 +180,31 @@ func oplogEdgeEntry(ctx context.Context, oplogColl *mongo.Collection, dir int) (
 	return raw, ts, nil
 }
 
-// loadNativePITR appends oplog entries from the snapshot's oplog top up to and
-// including restoreTS into local.oplog.rs. Must run on a standalone mongod.
-//
-// The chunks overlap the snapshot's own oplog from nativePITROverlap below its
-// top. That overlap is merged against the snapshot's oplog rather than
-// skipped: the slicer means to drop noops (so the snapshot's top may not be in
-// the chunks), and a crash-consistent snapshot may miss in-flight entries just
-// below its top (oplog holes) that a running node would truncate via its
-// oplogTruncateAfterPoint - which prepareData overrides with restoreTS.
-// Missing entries are inserted, matching entries are skipped, and any other
-// difference fails the restore.
-//
-// Forward reads of the oplog block on a standalone once entries above the
-// snapshot's top are inserted, so the merge cursor is drained before the
-// first insert and only reverse reads are used afterwards.
-//
-// The plan comes from planNativePITR, run before prepareData modifies local.*.
-func (r *PhysRestore) loadNativePITR(ctx context.Context, c *mongo.Client, p *nativePITRPlan) error {
-	if p == nil {
-		return nil
-	}
+// loadNativePITR appends the oplog entries in (from, to] from the PITR chunks
+// into local.oplog.rs. Must run on a standalone mongod whose oplog ends at from.
+func (r *PhysRestore) loadNativePITR(ctx context.Context, c *mongo.Client, from, to bson.Timestamp) error {
 	oplogColl := c.Database("local").Collection("oplog.rs")
-	from, top, bottom := p.from, p.top, p.bottom
 
-	cur, err := oplogColl.Find(ctx,
-		bson.D{{"ts", bson.D{{"$gte", from}, {"$lte", top}}}},
-		options.Find().SetSort(bson.D{{"$natural", 1}}))
+	chunks, err := r.nativePITRChunks()
 	if err != nil {
-		return errors.Wrap(err, "native pitr: open snapshot oplog cursor")
+		return err
 	}
-	defer cur.Close(ctx)
+	chain, err := nativePITRChain(chunks, from, to)
+	if err != nil {
+		return errors.Wrap(err, "native pitr")
+	}
+	r.log.Info("native pitr: loading oplog (%v, %v] from %d chunk(s)", from, to, len(chain))
 
 	l := &nativePITRLoader{
-		ctx:    ctx,
-		coll:   oplogColl,
-		snap:   &cursorOplog{ctx: ctx, cur: cur},
-		from:   from,
-		bottom: bottom,
-		top:    top,
-		end:    r.restoreTS,
-		start:  time.Now(),
-		logf:   r.log.Info,
+		ctx:   ctx,
+		coll:  oplogColl,
+		from:  from,
+		end:   to,
+		start: time.Now(),
 	}
 	l.lastLog = l.start
 
-	for _, ch := range p.chain {
+	for _, ch := range chain {
 		done, err := l.loadChunk(r.stg, ch, func(msg string, args ...any) {
 			r.log.Info(msg, args...)
 		})
@@ -334,9 +215,6 @@ func (r *PhysRestore) loadNativePITR(ctx context.Context, c *mongo.Client, p *na
 			break
 		}
 	}
-	if err := l.finishOverlap(); err != nil {
-		return errors.Wrap(err, "native pitr")
-	}
 	if err := l.flush(); err != nil {
 		return errors.Wrap(err, "native pitr")
 	}
@@ -345,71 +223,39 @@ func (r *PhysRestore) loadNativePITR(ctx context.Context, c *mongo.Client, p *na
 	if err != nil {
 		return err
 	}
-	want := top
+	want := from
 	if l.last.Compare(want) == 1 {
 		want = l.last
 	}
 	if newTop.Compare(want) != 0 {
 		return errors.Errorf("native pitr: oplog top after load is %v, expected %v", newTop, want)
 	}
-	if l.last.Compare(r.restoreTS) == -1 {
+	if l.last.Compare(to) == -1 {
 		r.log.Warning("native pitr: the last loaded entry %v is before the target %v "+
-			"(no writes in between, or the chunks end early)", l.last, r.restoreTS)
+			"(no writes in between, or the chunks end early)", l.last, to)
 	}
 
-	r.log.Info("native pitr: loaded %d oplog entries (%d bytes, %d hole(s) filled below the snapshot top) "+
-		"in %v, oplog %v -> %v",
-		l.inserted, l.bytes, l.holes, time.Since(l.start).Round(time.Second), top, newTop)
+	r.log.Info("native pitr: loaded %d oplog entries (%d bytes) in %v, oplog %v -> %v",
+		l.inserted, l.bytes, time.Since(l.start).Round(time.Second), from, newTop)
 	return nil
-}
-
-// snapshotOplog iterates the snapshot's oplog entries in the overlap with the
-// chunks, in ts order.
-type snapshotOplog interface {
-	next() (bson.Raw, bool, error)
-}
-
-type cursorOplog struct {
-	ctx context.Context
-	cur *mongo.Cursor
-}
-
-func (c *cursorOplog) next() (bson.Raw, bool, error) {
-	if c.cur.Next(c.ctx) {
-		return c.cur.Current, true, nil
-	}
-	return nil, false, c.cur.Err()
 }
 
 type nativePITRLoader struct {
 	ctx  context.Context
 	coll *mongo.Collection
-	snap snapshotOplog
 
-	from   bson.Timestamp // start of the merged overlap
-	bottom bson.Timestamp // snapshot's oplog bottom
-	top    bson.Timestamp // snapshot's oplog top
-	end    bson.Timestamp // restoreTS, inclusive
-	seen   bson.Timestamp // last chunk entry processed (dedups chunk boundaries)
-	last   bson.Timestamp // last entry above top queued for insert
-
-	// the snapshot entry the overlap merge is at
-	snapCur  bson.Raw
-	snapTS   bson.Timestamp
-	snapDone bool
-	snapInit bool
-
-	overlapDone bool
+	from bson.Timestamp // oplog top before the load, exclusive
+	end  bson.Timestamp // target, inclusive
+	seen bson.Timestamp // last chunk entry processed (dedups chunk boundaries)
+	last bson.Timestamp // last entry queued for insert
 
 	batch      []bson.Raw
 	batchBytes int
 	inserted   int64
 	bytes      int64
-	holes      int64
 
 	start   time.Time
 	lastLog time.Time
-	logf    func(string, ...any)
 
 	inChunk bool // an entry above seen was read from the current chunk
 }
@@ -478,8 +324,8 @@ func (l *nativePITRLoader) loadChunk(
 	}
 }
 
-// add handles one entry read from the chunks: entries up to the snapshot's top
-// are merged with the snapshot oplog, entries in (top, end] are queued.
+// add handles one entry read from the chunks: entries in (from, end] are
+// queued for insert.
 func (l *nativePITRLoader) add(doc bson.Raw) (bool, error) {
 	var ts bson.Timestamp
 	var ok bool
@@ -501,39 +347,13 @@ func (l *nativePITRLoader) add(doc bson.Raw) (bool, error) {
 	if ts.Compare(l.end) == 1 {
 		return true, nil
 	}
-
-	if ts.Compare(l.from) == -1 || ts.Compare(l.bottom) == -1 {
-		// before the merged overlap: already in the data
+	if ts.Compare(l.from) <= 0 {
+		// already in the restored oplog
 		return false, nil
 	}
-	if ts.Compare(l.top) <= 0 {
-		present, err := l.inSnapshot(ts, doc)
-		if err != nil || present {
-			return false, err
-		}
-		l.holes++
-		if l.holes > nativePITRMaxHoles {
-			return false, errors.Errorf("more than %d chunk entries below the snapshot top are missing "+
-				"from the snapshot oplog: not a few in-flight holes", nativePITRMaxHoles)
-		}
-		if l.logf != nil {
-			l.logf("native pitr: filling oplog hole %v (op %q, ns %q)",
-				ts, doc.Lookup("op").StringValue(), doc.Lookup("ns").StringValue())
-		}
-	} else {
-		if !l.overlapDone {
-			// fail before loading anything above the top if the overlap differs
-			if err := l.finishOverlap(); err != nil {
-				return false, err
-			}
-		}
-		l.last = ts
-	}
+	l.last = ts
 
-	// holes are held until the overlap merge is done: inserted earlier, the
-	// merge cursor could read them back as snapshot entries
-	if l.overlapDone && len(l.batch) > 0 &&
-		(len(l.batch) >= nativePITRBatchDocs || l.batchBytes+len(doc) > nativePITRBatchBytes) {
+	if len(l.batch) >= nativePITRBatchDocs || l.batchBytes+len(doc) > nativePITRBatchBytes {
 		if err := l.flush(); err != nil {
 			return false, err
 		}
@@ -544,122 +364,16 @@ func (l *nativePITRLoader) add(doc bson.Raw) (bool, error) {
 	return false, nil
 }
 
-// inSnapshot advances the snapshot oplog to ts and reports whether the
-// chunk entry is already there. Snapshot entries the chunks skip over must
-// be noops (the slicer doesn't save them); anything else means the snapshot
-// and the chunks come from different histories.
-func (l *nativePITRLoader) inSnapshot(ts bson.Timestamp, doc bson.Raw) (bool, error) {
-	for {
-		if err := l.advanceSnapshot(); err != nil {
-			return false, err
-		}
-		if l.snapDone {
-			return false, nil
-		}
-		switch l.snapTS.Compare(ts) {
-		case 1:
-			return false, nil
-		case 0:
-			if err := sameEntry(l.snapCur, doc); err != nil {
-				return false, errors.Wrapf(err, "entry %v differs between the snapshot oplog and the chunks", ts)
-			}
-			l.snapInit = false // consume
-			return true, nil
-		}
-		if err := l.skipSnapshotEntry(); err != nil {
-			return false, err
-		}
-	}
-}
-
-// finishOverlap checks the snapshot entries the chunks never reached.
-func (l *nativePITRLoader) finishOverlap() error {
-	l.overlapDone = true
-	for {
-		if err := l.advanceSnapshot(); err != nil {
-			return err
-		}
-		if l.snapDone {
-			return nil
-		}
-		if err := l.skipSnapshotEntry(); err != nil {
-			return err
-		}
-	}
-}
-
-func (l *nativePITRLoader) advanceSnapshot() error {
-	if l.snapInit || l.snapDone {
-		return nil
-	}
-	raw, ok, err := l.snap.next()
-	if err != nil {
-		return errors.Wrap(err, "read the snapshot oplog")
-	}
-	if !ok {
-		l.snapDone = true
-		return nil
-	}
-	var good bool
-	l.snapTS.T, l.snapTS.I, good = raw.Lookup("ts").TimestampOK()
-	if !good {
-		return errors.Errorf("snapshot oplog entry without ts: %v", raw)
-	}
-	// the cursor buffer is reused on the next call
-	l.snapCur = append(l.snapCur[:0], raw...)
-	l.snapInit = true
-	return nil
-}
-
-func (l *nativePITRLoader) skipSnapshotEntry() error {
-	if op := l.snapCur.Lookup("op").StringValue(); op != string(defs.OperationNoop) {
-		return errors.Errorf("snapshot oplog entry %v (op %q) is not in the PITR chunks: "+
-			"the snapshot and the chunks come from different histories", l.snapTS, op)
-	}
-	l.snapInit = false
-	return nil
-}
-
-// sameEntry compares two copies of an oplog entry. Chunks are raw copies of
-// oplog.rs entries, so the copies must be byte-identical.
-func sameEntry(a, b bson.Raw) error {
-	if bytes.Equal(a, b) {
-		return nil
-	}
-
-	// name the first differing field for the error
-	ea, _ := a.Elements()
-	for _, e := range ea {
-		if !e.Value().Equal(b.Lookup(e.Key())) {
-			return errors.Errorf("field %q: %v vs %v", e.Key(), e.Value(), b.Lookup(e.Key()))
-		}
-	}
-	eb, _ := b.Elements()
-	for _, e := range eb {
-		if _, err := a.LookupErr(e.Key()); err != nil {
-			return errors.Errorf("field %q only in the chunk entry: %v", e.Key(), e.Value())
-		}
-	}
-	return errors.New("same fields in a different order")
-}
-
 // flush inserts the queued entries.
 func (l *nativePITRLoader) flush() error {
-	// the batch may exceed the limits when holes were held for the merge
-	for i := 0; i < len(l.batch); {
-		j, size := i, 0
-		for j < len(l.batch) && j-i < nativePITRBatchDocs &&
-			(j == i || size+len(l.batch[j]) <= nativePITRBatchBytes) {
-			size += len(l.batch[j])
-			j++
-		}
-		if err := l.insert(l.batch[i:j]); err != nil {
-			return err
-		}
-		l.inserted += int64(j - i)
-		l.bytes += int64(size)
-		i = j
+	if len(l.batch) == 0 {
+		return nil
 	}
+	if err := l.insert(l.batch); err != nil {
+		return err
+	}
+	l.inserted += int64(len(l.batch))
+	l.bytes += int64(l.batchBytes)
 
 	l.batch = l.batch[:0]
 	l.batchBytes = 0
@@ -706,18 +420,6 @@ func nativeBigDocsSupported(v []int) bool {
 	default:
 		return false
 	}
-}
-
-// nativePITRChainOverlaps returns the consecutive chunks of a chain that
-// overlap beyond their shared boundary entry.
-func nativePITRChainOverlaps(chain []nativePITRChunk) [][2]string {
-	var ov [][2]string
-	for i := 1; i < len(chain); i++ {
-		if chain[i].start.Compare(chain[i-1].end) == -1 {
-			ov = append(ov, [2]string{chain[i-1].fname, chain[i].fname})
-		}
-	}
-	return ov
 }
 
 type countReader struct {

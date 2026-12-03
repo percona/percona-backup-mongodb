@@ -1907,39 +1907,18 @@ func (r *PhysRestore) getLasOpTime() (bson.Timestamp, error) {
 }
 
 func (r *PhysRestore) prepareData() error {
-	opts := []string{"--dbpath", r.dbpath,
-		"--setParameter", "disableLogicalSessionCacheRefresh=true"}
-	if r.nativePITR {
-		// don't log every oplog insert batch as a slow op
-		opts = append(opts, "--slowms", "100000")
-		if r.nativeBigDocs {
-			// oplog entries may be larger than the user document limit
-			opts = append(opts, "--setParameter", "allowDocumentsGreaterThanMaxUserSize=true")
-		}
-	}
-	err := r.startMongo(opts...)
+	err := r.startMongo("--dbpath", r.dbpath,
+		"--setParameter", "disableLogicalSessionCacheRefresh=true")
 	if err != nil {
 		return errors.Wrap(err, "start mongo")
 	}
 
-	c, err := r.tryConnNative(r.tmpPort, path.Join(r.dbpath, internalMongodLog), false)
+	c, err := tryConn(r.tmpPort, path.Join(r.dbpath, internalMongodLog))
 	if err != nil {
 		return errors.Wrap(err, "connect to mongo")
 	}
 
 	ctx := context.Background()
-
-	var nativePlan *nativePITRPlan
-	if r.nativePITR {
-		nativePlan, err = r.planNativePITR(ctx, c)
-		if err != nil {
-			// fail before local.* is modified
-			if serr := shutdownImpl(c, r.dbpath, true, r.tmpPort, r.mongodShutdownTimeout()); serr != nil {
-				r.log.Warning("native pitr: shut down mongod after the failed check: %v", serr)
-			}
-			return err
-		}
-	}
 
 	_, err = c.Database("local").Collection("replset.minvalid").DeleteMany(ctx, bson.D{})
 	if err != nil {
@@ -1972,17 +1951,6 @@ func (r *PhysRestore) prepareData() error {
 	)
 	if err != nil {
 		return errors.Wrap(err, "set oplogTruncateAfterPoint")
-	}
-
-	if r.nativePITR {
-		err = r.loadNativePITR(ctx, c, nativePlan)
-		if err != nil {
-			// don't leave the tmp mongod running on the datadir
-			if serr := shutdownImpl(c, r.dbpath, true, r.tmpPort, r.mongodShutdownTimeout()); serr != nil {
-				r.log.Warning("native pitr: shut down mongod after the failed load: %v", serr)
-			}
-			return err
-		}
 	}
 
 	return r.shutdown(c)

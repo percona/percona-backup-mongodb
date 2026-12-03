@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -107,17 +106,6 @@ func batchTS(t *testing.T, l *nativePITRLoader) []bson.Timestamp {
 	return out
 }
 
-type sliceOplog []bson.Raw
-
-func (s *sliceOplog) next() (bson.Raw, bool, error) {
-	if len(*s) == 0 {
-		return nil, false, nil
-	}
-	d := (*s)[0]
-	*s = (*s)[1:]
-	return d, true, nil
-}
-
 func op(t *testing.T, at bson.Timestamp, o string) bson.Raw {
 	t.Helper()
 	b, err := bson.Marshal(bson.D{{"ts", at}, {"t", int64(1)}, {"op", o}, {"ns", "db.c"}, {"o", bson.D{}}})
@@ -128,10 +116,9 @@ func op(t *testing.T, at bson.Timestamp, o string) bson.Raw {
 }
 
 func TestNativePITRLoaderAdd(t *testing.T) {
-	// snapshot oplog [bottom 100, top 200-5]; target 300-0
-	newLoader := func(snap ...bson.Raw) *nativePITRLoader {
-		s := sliceOplog(snap)
-		return &nativePITRLoader{snap: &s, bottom: nts(100, 0), top: nts(200, 5), end: nts(300, 0)}
+	// restored oplog top 200-5; target 300-0
+	newLoader := func() *nativePITRLoader {
+		return &nativePITRLoader{from: nts(200, 5), end: nts(300, 0)}
 	}
 	feed := func(t *testing.T, l *nativePITRLoader, docs ...bson.Raw) error {
 		t.Helper()
@@ -144,7 +131,7 @@ func TestNativePITRLoaderAdd(t *testing.T) {
 				break
 			}
 		}
-		return l.finishOverlap()
+		return nil
 	}
 	expect := func(t *testing.T, l *nativePITRLoader, want ...bson.Timestamp) {
 		t.Helper()
@@ -159,144 +146,29 @@ func TestNativePITRLoaderAdd(t *testing.T) {
 		}
 	}
 
-	t.Run("merges the overlap, loads (top, end], stops after end", func(t *testing.T) {
-		l := newLoader(op(t, nts(150, 1), "i"), op(t, nts(200, 4), "u"), op(t, nts(200, 5), "i"))
-		err := feed(t, l, op(t, nts(150, 1), "i"), op(t, nts(200, 4), "u"), op(t, nts(200, 5), "i"),
+	t.Run("skips up to from, loads (from, end], stops after end", func(t *testing.T) {
+		l := newLoader()
+		err := feed(t, l, op(t, nts(150, 1), "i"), op(t, nts(200, 5), "i"),
 			op(t, nts(200, 6), "i"), op(t, nts(250, 1), "d"), op(t, nts(300, 0), "i"), op(t, nts(300, 1), "i"))
 		if err != nil {
 			t.Fatal(err)
 		}
 		expect(t, l, nts(200, 6), nts(250, 1), nts(300, 0))
-		if l.last != nts(300, 0) || l.holes != 0 {
-			t.Fatalf("last %v holes %d", l.last, l.holes)
+		if l.last != nts(300, 0) {
+			t.Fatalf("last %v", l.last)
 		}
 	})
 
-	t.Run("noop top isn't in the chunks", func(t *testing.T) {
-		l := newLoader(op(t, nts(190, 0), "i"), op(t, nts(200, 5), "n"))
-		if err := feed(t, l, op(t, nts(190, 0), "i"), op(t, nts(210, 0), "i")); err != nil {
+	t.Run("noops are loaded as is", func(t *testing.T) {
+		l := newLoader()
+		if err := feed(t, l, op(t, nts(210, 0), "n"), op(t, nts(220, 0), "i")); err != nil {
 			t.Fatal(err)
 		}
-		expect(t, l, nts(210, 0))
+		expect(t, l, nts(210, 0), nts(220, 0))
 	})
 
-	t.Run("noops inside the overlap are skipped", func(t *testing.T) {
-		l := newLoader(op(t, nts(150, 0), "n"), op(t, nts(190, 0), "i"), op(t, nts(195, 0), "n"), op(t, nts(200, 5), "i"))
-		if err := feed(t, l, op(t, nts(190, 0), "i"), op(t, nts(200, 5), "i"), op(t, nts(210, 0), "i")); err != nil {
-			t.Fatal(err)
-		}
-		expect(t, l, nts(210, 0))
-	})
-
-	t.Run("hole below the top is filled", func(t *testing.T) {
-		l := newLoader(op(t, nts(190, 0), "i"), op(t, nts(200, 5), "i"))
-		err := feed(t, l, op(t, nts(190, 0), "i"), op(t, nts(195, 0), "u"), op(t, nts(200, 5), "i"), op(t, nts(210, 0), "i"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		expect(t, l, nts(195, 0), nts(210, 0))
-		if l.holes != 1 {
-			t.Fatalf("holes %d", l.holes)
-		}
-	})
-
-	t.Run("snapshot write missing from the chunks fails before anything above the top is queued", func(t *testing.T) {
-		l := newLoader(op(t, nts(190, 0), "i"), op(t, nts(195, 0), "i"), op(t, nts(200, 5), "n"))
-		if err := feed(t, l, op(t, nts(190, 0), "i"), op(t, nts(210, 0), "i")); err == nil {
-			t.Fatal("expected different-histories error")
-		}
-		expect(t, l)
-	})
-
-	t.Run("snapshot top write missing from the chunks fails", func(t *testing.T) {
-		l := newLoader(op(t, nts(190, 0), "i"), op(t, nts(200, 5), "i"))
-		if err := feed(t, l, op(t, nts(190, 0), "i"), op(t, nts(210, 0), "i")); err == nil {
-			t.Fatal("expected different-histories error")
-		}
-		expect(t, l)
-	})
-
-	t.Run("same ts, different entry fails", func(t *testing.T) {
-		l := newLoader(op(t, nts(190, 0), "i"), op(t, nts(200, 5), "i"))
-		if err := feed(t, l, op(t, nts(190, 0), "d")); err == nil {
-			t.Fatal("expected mismatch error")
-		}
-	})
-
-	t.Run("same ts, op and ns but a different operation fails", func(t *testing.T) {
-		withO := func(at bson.Timestamp, o, o2 bson.D) bson.Raw {
-			d := bson.D{{"ts", at}, {"t", int64(1)}, {"op", "u"}, {"ns", "db.c"}, {"o", o}}
-			if o2 != nil {
-				d = append(d, bson.E{"o2", o2})
-			}
-			b, err := bson.Marshal(d)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return b
-		}
-		set := func(v int) bson.D { return bson.D{{"$v", 2}, {"diff", bson.D{{"u", bson.D{{"x", v}}}}}} }
-		id := func(v int) bson.D { return bson.D{{"_id", v}} }
-
-		for name, c := range map[string][2]bson.Raw{
-			"o":  {withO(nts(190, 0), set(1), id(1)), withO(nts(190, 0), set(2), id(1))},
-			"o2": {withO(nts(190, 0), set(1), id(1)), withO(nts(190, 0), set(1), id(2))},
-		} {
-			l := newLoader(c[0], op(t, nts(200, 5), "i"))
-			err := feed(t, l, c[1], op(t, nts(200, 5), "i"))
-			if err == nil || !strings.Contains(err.Error(), "differs between the snapshot oplog and the chunks") {
-				t.Errorf("%s differs: expected mismatch error, got %v", name, err)
-			}
-		}
-
-		l := newLoader(withO(nts(190, 0), set(1), id(1)), op(t, nts(200, 5), "i"))
-		if err := feed(t, l, withO(nts(190, 0), set(1), id(1)), op(t, nts(200, 5), "i")); err != nil {
-			t.Errorf("identical entry: %v", err)
-		}
-	})
-
-	t.Run("same operation but a different collection or transaction fails", func(t *testing.T) {
-		mk := func(extra ...bson.E) bson.Raw {
-			d := bson.D{{"ts", nts(190, 0)}, {"t", int64(1)}, {"op", "i"}, {"ns", "db.c"},
-				{"o", bson.D{{"_id", 1}}}}
-			b, err := bson.Marshal(append(d, extra...))
-			if err != nil {
-				t.Fatal(err)
-			}
-			return b
-		}
-		uuid := func(b byte) bson.E {
-			return bson.E{"ui", bson.Binary{Subtype: 4, Data: bytes.Repeat([]byte{b}, 16)}}
-		}
-		txn := func(n int64) []bson.E {
-			return []bson.E{{"lsid", bson.D{{"id", bson.Binary{Subtype: 4, Data: make([]byte, 16)}}}}, {"txnNumber", n}}
-		}
-
-		for name, c := range map[string][2]bson.Raw{
-			"ui":                     {mk(uuid(1)), mk(uuid(2))},
-			"txnNumber":              {mk(txn(1)...), mk(txn(2)...)},
-			"lsid only in the chunk": {mk(), mk(txn(1)...)},
-		} {
-			l := newLoader(c[0], op(t, nts(200, 5), "i"))
-			err := feed(t, l, c[1], op(t, nts(200, 5), "i"))
-			if err == nil || !strings.Contains(err.Error(), "differs between the snapshot oplog and the chunks") {
-				t.Errorf("%s: expected mismatch error, got %v", name, err)
-			}
-		}
-	})
-
-	t.Run("entries below the snapshot oplog bottom are skipped", func(t *testing.T) {
-		l := newLoader(op(t, nts(100, 0), "i"), op(t, nts(200, 5), "i"))
-		err := feed(t, l, op(t, nts(90, 0), "i"), op(t, nts(99, 9), "i"), op(t, nts(100, 0), "i"),
-			op(t, nts(200, 5), "i"), op(t, nts(210, 0), "i"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		expect(t, l, nts(210, 0))
-	})
-
-	t.Run("duplicate boundary entries from adjacent chunks are skipped", func(t *testing.T) {
-		l := newLoader(op(t, nts(200, 5), "i"))
+	t.Run("overlapping chunk heads are deduplicated", func(t *testing.T) {
+		l := newLoader()
 		// chunk 1
 		if err := feed(t, l, op(t, nts(200, 5), "i"), op(t, nts(220, 0), "i"), op(t, nts(240, 0), "i")); err != nil {
 			t.Fatal(err)
@@ -310,30 +182,8 @@ func TestNativePITRLoaderAdd(t *testing.T) {
 	})
 
 	t.Run("timestamps going backwards inside a chunk fail", func(t *testing.T) {
-		l := newLoader(op(t, nts(200, 5), "i"))
+		l := newLoader()
 		err := feed(t, l, op(t, nts(200, 5), "i"), op(t, nts(240, 0), "i"), op(t, nts(220, 0), "i"))
-		if err == nil {
-			t.Fatal("expected error")
-		}
-	})
-
-	t.Run("entries before the merged overlap are skipped", func(t *testing.T) {
-		l := newLoader(op(t, nts(180, 0), "i"), op(t, nts(200, 5), "i"))
-		l.from = nts(180, 0)
-		// 150 is in the snapshot oplog but before the overlap: not merged, not a hole
-		err := feed(t, l, op(t, nts(150, 0), "i"), op(t, nts(180, 0), "i"), op(t, nts(200, 5), "i"), op(t, nts(210, 0), "i"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		expect(t, l, nts(210, 0))
-	})
-
-	t.Run("too many holes fail", func(t *testing.T) {
-		l := newLoader(op(t, nts(200, 5), "i"))
-		var err error
-		for i := uint32(0); i <= nativePITRMaxHoles && err == nil; i++ {
-			_, err = l.add(op(t, nts(150, i+1), "i"))
-		}
 		if err == nil {
 			t.Fatal("expected error")
 		}
@@ -354,25 +204,14 @@ func TestNativePITRCoverage(t *testing.T) {
 	c := chunk("c", nts(300, 2), nts(400, 9))
 	old := chunk("old", nts(10, 0), nts(50, 0)) // separate earlier segment
 
-	from, ov := nativePITRCoverage([]nativePITRChunk{c, old, b, a}, nts(350, 0))
-	if from != nts(100, 1) || len(ov) != 0 {
-		t.Fatalf("from %v overlaps %v", from, ov)
+	if from := nativePITRCoverage([]nativePITRChunk{c, old, b, a}, nts(350, 0)); from != nts(100, 1) {
+		t.Fatalf("from %v, want start of a", from)
 	}
-
-	from, _ = nativePITRCoverage([]nativePITRChunk{a, c}, nts(350, 0))
-	if from != nts(300, 2) {
+	if from := nativePITRCoverage([]nativePITRChunk{a, c}, nts(350, 0)); from != nts(300, 2) {
 		t.Fatalf("gap: from %v, want start of c", from)
 	}
-
-	from, _ = nativePITRCoverage([]nativePITRChunk{a, b}, nts(500, 0))
-	if from != nts(500, 0) {
+	if from := nativePITRCoverage([]nativePITRChunk{a, b}, nts(500, 0)); from != nts(500, 0) {
 		t.Fatalf("not covered: from %v, want target", from)
-	}
-
-	x := chunk("x", nts(150, 0), nts(250, 0)) // overlaps a and b beyond the boundary
-	_, ov = nativePITRCoverage([]nativePITRChunk{a, b, c, x}, nts(350, 0))
-	if len(ov) == 0 {
-		t.Fatal("expected overlap warning")
 	}
 }
 
@@ -473,18 +312,6 @@ func TestNativePITRChunkRoundTrip(t *testing.T) {
 	}
 }
 
-func TestNativePITRChainOverlaps(t *testing.T) {
-	a := chunk("a", nts(100, 1), nts(200, 5))
-	b := chunk("b", nts(200, 5), nts(300, 2))
-	x := chunk("x", nts(250, 0), nts(400, 0))
-	if ov := nativePITRChainOverlaps([]nativePITRChunk{a, b}); len(ov) != 0 {
-		t.Fatalf("shared boundary reported as overlap: %v", ov)
-	}
-	if ov := nativePITRChainOverlaps([]nativePITRChunk{a, b, x}); len(ov) != 1 {
-		t.Fatalf("overlap not reported: %v", ov)
-	}
-}
-
 func TestNativeBigDocsSupported(t *testing.T) {
 	for _, c := range []struct {
 		v    []int
@@ -555,62 +382,6 @@ func TestNativePITRExtDumpRoundTrip(t *testing.T) {
 	}
 }
 
-func TestNativePITRPlanChain(t *testing.T) {
-	// snapshot oplog [bottom, top] = [{500 1}, {1000 7}], target {1300 0}
-	top, bottom, end := nts(1000, 7), nts(500, 1), nts(1300, 0)
-	early := chunk("early", nts(400, 1), nts(990, 3))
-	mid := chunk("mid", nts(990, 3), nts(1200, 4))
-	atTop := chunk("atTop", top, nts(1200, 4))
-	late := chunk("late", nts(1200, 4), nts(1400, 2))
-
-	cases := []struct {
-		name     string
-		chunks   []nativePITRChunk
-		top      bson.Timestamp
-		bottom   bson.Timestamp
-		wantFrom bson.Timestamp
-		want     []string
-		wantErr  bool
-	}{
-		{"overlap starts 60s below the top", []nativePITRChunk{early, mid, late}, top, bottom,
-			nts(940, 0), []string{"early", "mid", "late"}, false},
-		{"overlap clamped to the snapshot bottom", []nativePITRChunk{early, mid, late}, top, nts(970, 2),
-			nts(970, 2), []string{"early", "mid", "late"}, false},
-		{"pitr started at the snapshot top", []nativePITRChunk{atTop, late}, top, bottom,
-			top, []string{"atTop", "late"}, false},
-		{"pitr started just below the top", []nativePITRChunk{mid, late}, top, bottom,
-			nts(990, 3), []string{"mid", "late"}, false},
-		{"chunks start after the top", []nativePITRChunk{chunk("after", nts(1000, 8), nts(1400, 2))}, top, bottom,
-			bson.Timestamp{}, nil, true},
-		{"gap between the chunks", []nativePITRChunk{early, late}, top, bottom,
-			bson.Timestamp{}, nil, true},
-		{"overlapping chunks in the chain", []nativePITRChunk{early, chunk("x", nts(980, 0), nts(1350, 0))}, top, bottom,
-			bson.Timestamp{}, nil, true},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			p, err := nativePITRPlanChain(c.chunks, c.top, c.bottom, end)
-			if c.wantErr {
-				if err == nil {
-					t.Fatalf("want an error, got chain %v from %v", chainNames(p.chain), p.from)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if p.from != c.wantFrom {
-				t.Errorf("from %v, want %v", p.from, c.wantFrom)
-			}
-			if got := chainNames(p.chain); !slices.Equal(got, c.want) {
-				t.Errorf("chain %v, want %v", got, c.want)
-			}
-		})
-	}
-}
-
-// An s2 stream has no end marker: cut at a block boundary, it decompresses to
-// a clean EOF. loadChunk must catch a read that ends before the object does.
 func TestNativePITRChunkShortRead(t *testing.T) {
 	dir := t.TempDir()
 	stg, err := fs.New(&fs.Config{Path: dir})
@@ -656,10 +427,9 @@ func TestNativePITRChunkShortRead(t *testing.T) {
 		t.Fatalf("chunks %+v, want one of %d bytes", chunks, len(full))
 	}
 
-	// every entry is below the merged overlap: read and skipped, nothing inserted
+	// every entry is at or before from: read and skipped, nothing inserted
 	load := func() error {
-		l := &nativePITRLoader{from: nts(1790758175, 0), bottom: nts(1, 0), top: nts(1790758176, 0),
-			end: nts(1790758177, 0), lastLog: time.Now()}
+		l := &nativePITRLoader{from: nts(1790758175, 0), end: nts(1790758177, 0), lastLog: time.Now()}
 		_, err := l.loadChunk(stg, chunks[0], func(string, ...any) {})
 		return err
 	}
