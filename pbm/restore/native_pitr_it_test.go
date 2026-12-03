@@ -116,8 +116,10 @@ func TestNativePITRIntegration(t *testing.T) {
 	}
 	entries := oplogEntries(t, lc)
 	mid := len(entries) - 3000
-	writeChunk(t, stg, entries[:mid+1], true)
-	writeChunk(t, stg, entries[mid:], false)
+	chunks := []oplog.OplogChunk{
+		writeChunk(t, stg, entries[:mid+1], true),
+		writeChunk(t, stg, entries[mid:], false),
+	}
 	stopMongod(t, lc, live)
 
 	// phase 1 restores the snapshot to its own top (prepareData +
@@ -133,6 +135,8 @@ func TestNativePITRIntegration(t *testing.T) {
 		nativePITR:    true,
 		nativePITRTS:  target,
 		nativeBigDocs: true,
+		// the preflight gets them from pbmPITRChunks while the cluster is up
+		nativePITRChunks: chunks,
 	}
 	if err := r.setTmpConf(nil); err != nil {
 		t.Fatal(err)
@@ -251,7 +255,7 @@ func oplogEntries(t *testing.T, c *mongo.Client) []bson.Raw {
 	return out
 }
 
-func writeChunk(t *testing.T, stg storage.Storage, entries []bson.Raw, dropNoops bool) {
+func writeChunk(t *testing.T, stg storage.Storage, entries []bson.Raw, dropNoops bool) oplog.OplogChunk {
 	t.Helper()
 	ts := func(d bson.Raw) bson.Timestamp {
 		var x bson.Timestamp
@@ -274,8 +278,13 @@ func writeChunk(t *testing.T, stg storage.Storage, entries []bson.Raw, dropNoops
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	name := oplog.FormatChunkFilepath("rs01", ts(entries[0]), ts(entries[len(entries)-1]), compress.CompressionTypeS2)
+	start, end := ts(entries[0]), ts(entries[len(entries)-1])
+	name := oplog.FormatChunkFilepath("rs01", start, end, compress.CompressionTypeS2)
 	if err := stg.Save(name, &buf); err != nil {
 		t.Fatal(err)
+	}
+	// the chunk's metadata, as the slicer saves it in pbmPITRChunks
+	return oplog.OplogChunk{
+		RS: "rs01", FName: name, Compression: compress.CompressionTypeS2, StartTS: start, EndTS: end,
 	}
 }

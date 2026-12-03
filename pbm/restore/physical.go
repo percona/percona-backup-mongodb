@@ -144,6 +144,8 @@ type PhysRestore struct {
 	nativePITR bool
 	// PITR time for native replay; the snapshot itself is restored to restoreTS
 	nativePITRTS bson.Timestamp
+	// PITR chunks reaching nativePITRTS, from the chunks metadata
+	nativePITRChunks []oplog.OplogChunk
 	// mongod supports allowDocumentsGreaterThanMaxUserSize (7.0.6+)
 	nativeBigDocs bool
 	// closed when the last mongod started by startMongo exits
@@ -1309,7 +1311,7 @@ func (r *PhysRestore) Snapshot(
 			return errors.Wrap(err, "native pitr: get mongod version")
 		}
 		r.nativeBigDocs = nativeBigDocsSupported(mv.Version)
-		if err = r.nativePITRPreflight(); err != nil {
+		if err = r.nativePITRPreflight(ctx); err != nil {
 			return err
 		}
 	}
@@ -3323,9 +3325,10 @@ type extDump struct {
 	RestoreMeta *RestoreMeta
 	LogOrdinal  int
 
-	NativePITR    bool           `json:",omitempty"`
-	NativePITRTS  bson.Timestamp `json:",omitzero"`
-	NativeBigDocs bool           `json:",omitempty"`
+	NativePITR       bool               `json:",omitempty"`
+	NativePITRTS     bson.Timestamp     `json:",omitzero"`
+	NativePITRChunks []oplog.OplogChunk `json:",omitempty"`
+	NativeBigDocs    bool               `json:",omitempty"`
 }
 
 // extDumpFromPhysRestore creates external restore dump file on the storage.
@@ -3361,6 +3364,7 @@ func (r *PhysRestore) extDumpFromPhysRestore(restoreMeta *RestoreMeta) error {
 		LogOrdinal:         logOrdinal,
 		NativePITR:         r.nativePITR,
 		NativePITRTS:       r.nativePITRTS,
+		NativePITRChunks:   r.nativePITRChunks,
 		NativeBigDocs:      r.nativeBigDocs,
 	})
 	if err != nil {
@@ -3534,6 +3538,7 @@ func physRestoreFromExtDump(
 		rsMap:              extDump.RSMap,
 		nativePITR:         extDump.NativePITR,
 		nativePITRTS:       extDump.NativePITRTS,
+		nativePITRChunks:   extDump.NativePITRChunks,
 		nativeBigDocs:      extDump.NativeBigDocs,
 	}
 	restoreMeta := extDump.RestoreMeta

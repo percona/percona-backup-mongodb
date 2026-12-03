@@ -3,8 +3,10 @@ package restore
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,64 +27,99 @@ import (
 
 func nts(t, i uint32) bson.Timestamp { return bson.Timestamp{T: t, I: i} }
 
-func chunk(name string, start, end bson.Timestamp) nativePITRChunk {
-	return nativePITRChunk{fname: name, start: start, end: end}
+func chunk(name string, start, end bson.Timestamp) oplog.OplogChunk {
+	return oplog.OplogChunk{RS: "rs01", FName: name, StartTS: start, EndTS: end}
 }
 
-func chainNames(c []nativePITRChunk) []string {
+func chunkNames(c []oplog.OplogChunk) []string {
 	names := make([]string, len(c))
 	for i := range c {
-		names[i] = c[i].fname
+		names[i] = c[i].FName
 	}
 	return names
 }
 
-func TestNativePITRChain(t *testing.T) {
-	// adjacent PBM chunks share their boundary entry
+func TestNativePITRContiguous(t *testing.T) {
+	old := chunk("old", nts(10, 0), nts(50, 0)) // earlier, separate run
 	a := chunk("a", nts(100, 1), nts(200, 5))
 	b := chunk("b", nts(200, 5), nts(300, 2))
 	c := chunk("c", nts(300, 2), nts(400, 9))
 
 	cases := []struct {
-		name     string
-		chunks   []nativePITRChunk
-		from, to bson.Timestamp
-		want     []string
-		wantErr  bool
+		name    string
+		chunks  []oplog.OplogChunk
+		to      bson.Timestamp
+		want    []string
+		wantErr bool
 	}{
-		{"contiguous, unsorted input", []nativePITRChunk{c, a, b}, nts(150, 0), nts(350, 0), []string{"a", "b", "c"}, false},
-		// a chunk includes its start entry (slicer copies ts >= start)
-		{"from on a boundary", []nativePITRChunk{a, b, c}, nts(200, 5), nts(250, 0), []string{"b"}, false},
-		{"to on a boundary", []nativePITRChunk{a, b, c}, nts(150, 0), nts(300, 2), []string{"a", "b"}, false},
-		{"single chunk", []nativePITRChunk{a, b, c}, nts(110, 0), nts(190, 0), []string{"a"}, false},
-		{"overlapping duplicate takes furthest", []nativePITRChunk{a, chunk("a2", nts(100, 1), nts(250, 0)), b, c},
-			nts(150, 0), nts(240, 0), []string{"a2"}, false},
-		{"gap", []nativePITRChunk{a, c}, nts(150, 0), nts(350, 0), nil, true},
-		{"from before first chunk", []nativePITRChunk{a, b, c}, nts(50, 0), nts(150, 0), nil, true},
-		{"to after last chunk", []nativePITRChunk{a, b, c}, nts(150, 0), nts(500, 0), nil, true},
-		{"no chunks", nil, nts(150, 0), nts(350, 0), nil, true},
+		{"drops the run before a gap", []oplog.OplogChunk{old, a, b, c}, nts(350, 0), []string{"a", "b", "c"}, false},
+		{"gap inside", []oplog.OplogChunk{a, c}, nts(350, 0), []string{"c"}, false},
+		{"target on the last chunk's end", []oplog.OplogChunk{a, b}, nts(300, 2), []string{"a", "b"}, false},
+		{"last chunk ends before the target", []oplog.OplogChunk{a, b}, nts(350, 0), nil, true},
+		{"no chunks", nil, nts(350, 0), nil, true},
 	}
-
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := nativePITRChain(tc.chunks, tc.from, tc.to)
+			got, err := nativePITRContiguous(tc.chunks, tc.to)
 			if tc.wantErr {
 				if err == nil {
-					t.Fatalf("expected error, got chain %v", chainNames(got))
+					t.Fatalf("expected error, got %v", chunkNames(got))
 				}
 				return
 			}
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			names := chainNames(got)
-			if len(names) != len(tc.want) {
-				t.Fatalf("chain %v, want %v", names, tc.want)
+			if !slices.Equal(chunkNames(got), tc.want) {
+				t.Fatalf("got %v, want %v", chunkNames(got), tc.want)
 			}
-			for i := range names {
-				if names[i] != tc.want[i] {
-					t.Fatalf("chain %v, want %v", names, tc.want)
-				}
+		})
+	}
+}
+
+func TestNativePITRSelectAndCheckChunks(t *testing.T) {
+	dir := t.TempDir()
+	stg, err := fs.New(&fs.Config{Path: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// adjacent PBM chunks share their boundary entry
+	a := chunk("a", nts(100, 1), nts(200, 5))
+	b := chunk("b", nts(200, 5), nts(300, 2))
+	c := chunk("c", nts(300, 2), nts(400, 9))
+	for _, ch := range []oplog.OplogChunk{a, b, c} {
+		if err := stg.Save(ch.FName, strings.NewReader("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all := []oplog.OplogChunk{a, b, c}
+
+	cases := []struct {
+		name     string
+		chunks   []oplog.OplogChunk
+		from, to bson.Timestamp
+		want     []string
+		wantErr  bool
+	}{
+		{"window inside", all, nts(250, 0), nts(350, 0), []string{"b", "c"}, false},
+		// the snapshot's restore time on a chunk boundary
+		{"from on a boundary", all, nts(200, 5), nts(250, 0), []string{"a", "b"}, false},
+		{"to on a boundary", all, nts(150, 0), nts(300, 2), []string{"a", "b", "c"}, false},
+		{"from before the first chunk", all, nts(50, 0), nts(150, 0), []string{"a"}, true},
+		{"to after the last chunk", all, nts(150, 0), nts(500, 0), []string{"a", "b", "c"}, true},
+		{"gap", []oplog.OplogChunk{a, c}, nts(150, 0), nts(350, 0), []string{"a", "c"}, true},
+		{"missing on the storage", []oplog.OplogChunk{a, chunk("gone", nts(200, 5), nts(300, 2))},
+			nts(150, 0), nts(250, 0), []string{"a", "gone"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := nativePITRSelectChunks(tc.chunks, tc.from, tc.to)
+			if !slices.Equal(chunkNames(got), tc.want) {
+				t.Fatalf("selected %v, want %v", chunkNames(got), tc.want)
+			}
+			err := checkChunks(stg, got, tc.from, tc.to)
+			if tc.wantErr != (err != nil) {
+				t.Fatalf("checkChunks: %v, want error %v", err, tc.wantErr)
 			}
 		})
 	}
@@ -198,55 +235,6 @@ func TestNativePITRLoaderAdd(t *testing.T) {
 	})
 }
 
-func TestNativePITRCoverage(t *testing.T) {
-	a := chunk("a", nts(100, 1), nts(200, 5))
-	b := chunk("b", nts(200, 5), nts(300, 2))
-	c := chunk("c", nts(300, 2), nts(400, 9))
-	old := chunk("old", nts(10, 0), nts(50, 0)) // separate earlier segment
-
-	if from := nativePITRCoverage([]nativePITRChunk{c, old, b, a}, nts(350, 0)); from != nts(100, 1) {
-		t.Fatalf("from %v, want start of a", from)
-	}
-	if from := nativePITRCoverage([]nativePITRChunk{a, c}, nts(350, 0)); from != nts(300, 2) {
-		t.Fatalf("gap: from %v, want start of c", from)
-	}
-	if from := nativePITRCoverage([]nativePITRChunk{a, b}, nts(500, 0)); from != nts(500, 0) {
-		t.Fatalf("not covered: from %v, want target", from)
-	}
-}
-
-func TestNativePITRParseChunkNames(t *testing.T) {
-	files := []storage.FileInfo{
-		{Name: "20260930/20260930090934-5181.20260930091934-5170.oplog.s2"},
-		{Name: "20260930/20260930091934-5170.20260930092934-3.oplog.gz"},
-		{Name: "20260930/20260930092934-3.20260930093934-1.oplog"},
-		{Name: "20260930/garbage.txt"},
-	}
-	got := parseNativePITRChunks("rs01", files, log.DiscardEvent)
-	want := []nativePITRChunk{
-		{
-			fname: "pbmPitr/rs01/20260930/20260930090934-5181.20260930091934-5170.oplog.s2",
-			start: nts(1790759374, 5181), end: nts(1790759974, 5170), comp: compress.CompressionTypeS2,
-		},
-		{
-			fname: "pbmPitr/rs01/20260930/20260930091934-5170.20260930092934-3.oplog.gz",
-			start: nts(1790759974, 5170), end: nts(1790760574, 3), comp: compress.CompressionTypeGZIP,
-		},
-		{
-			fname: "pbmPitr/rs01/20260930/20260930092934-3.20260930093934-1.oplog",
-			start: nts(1790760574, 3), end: nts(1790761174, 1), comp: compress.CompressionTypeNone,
-		},
-	}
-	if len(got) != len(want) {
-		t.Fatalf("got %d chunks, want %d: %+v", len(got), len(want), got)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("chunk %d:\n got %+v\nwant %+v", i, got[i], want[i])
-		}
-	}
-}
-
 // A chunk written the way the slicer writes it must read back through
 // loadChunk's decode path with every ts intact.
 func TestNativePITRChunkRoundTrip(t *testing.T) {
@@ -277,21 +265,15 @@ func TestNativePITRChunkRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	files, err := stg.List("pbmPitr/rs01", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	chunks := parseNativePITRChunks("rs01", files, log.DiscardEvent)
-	if len(chunks) != 1 || chunks[0].fname != name {
-		t.Fatalf("chunks %+v, want %s", chunks, name)
-	}
+	ch := chunk(name, start, end)
+	ch.Compression = compress.CompressionTypeS2
 
-	sr, err := stg.SourceReader(chunks[0].fname)
+	sr, err := stg.SourceReader(ch.FName)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer sr.Close()
-	rdr, err := compress.Decompress(sr, chunks[0].comp)
+	rdr, err := compress.Decompress(sr, ch.Compression)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,6 +342,7 @@ func TestNativePITRExtDumpRoundTrip(t *testing.T) {
 			}
 			if native {
 				r.nativePITRTS = nts(200, 2)
+				r.nativePITRChunks = []oplog.OplogChunk{chunk("a", nts(100, 1), nts(150, 0)), chunk("b", nts(150, 0), nts(250, 0))}
 			}
 			if err := r.extDumpFromPhysRestore(&RestoreMeta{Name: name}); err != nil {
 				t.Fatal(err)
@@ -383,6 +366,9 @@ func TestNativePITRExtDumpRoundTrip(t *testing.T) {
 			}
 			if got.nativePITRTS != r.nativePITRTS {
 				t.Errorf("nativePITRTS %v, want %v", got.nativePITRTS, r.nativePITRTS)
+			}
+			if !slices.Equal(got.nativePITRChunks, r.nativePITRChunks) {
+				t.Errorf("nativePITRChunks %+v, want %+v", got.nativePITRChunks, r.nativePITRChunks)
 			}
 		})
 	}
@@ -424,34 +410,35 @@ func TestNativePITRChunkShortRead(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	files, err := stg.List("pbmPitr/rs01", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	chunks := parseNativePITRChunks("rs01", files, log.DiscardEvent)
-	if len(chunks) != 1 || chunks[0].size != int64(len(full)) {
-		t.Fatalf("chunks %+v, want one of %d bytes", chunks, len(full))
-	}
+	ch := chunk(name, start, end)
+	ch.Compression = compress.CompressionTypeS2
 
 	// every entry is at or before from: read and skipped, nothing inserted
-	load := func() error {
+	load := func(stg storage.Storage) error {
 		l := &nativePITRLoader{from: nts(1790758175, 0), end: nts(1790758177, 0), lastLog: time.Now()}
-		_, err := l.loadChunk(stg, chunks[0], func(string, ...any) {})
+		_, err := l.loadChunk(stg, ch, func(string, ...any) {})
 		return err
 	}
 
-	if err := load(); err != nil {
+	if err := load(stg); err != nil {
 		t.Fatalf("whole object: %v", err)
 	}
 
-	// the read now ends at a block boundary, before the object's listed size
-	if err := os.WriteFile(filepath.Join(dir, name), full[:cut], 0o600); err != nil {
-		t.Fatal(err)
-	}
-	err = load()
+	// the read ends at a block boundary, before the object's size
+	err = load(cutStorage{Storage: stg, data: full[:cut]})
 	if err == nil || !strings.Contains(err.Error(), "short read") {
 		t.Fatalf("object cut at a block boundary: want a short read error, got %v", err)
 	}
+}
+
+// cutStorage serves data instead of the object's content.
+type cutStorage struct {
+	storage.Storage
+	data []byte
+}
+
+func (s cutStorage) SourceReader(string) (io.ReadCloser, error) {
+	return io.NopCloser(bytes.NewReader(s.data)), nil
 }
 
 func TestNativeReplayApplied(t *testing.T) {

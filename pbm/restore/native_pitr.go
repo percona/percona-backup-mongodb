@@ -18,7 +18,6 @@ import (
 	"io"
 	"os"
 	"path"
-	"sort"
 	"time"
 
 	"github.com/mongodb/mongo-tools/common/db"
@@ -27,9 +26,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/percona/percona-backup-mongodb/pbm/compress"
-	"github.com/percona/percona-backup-mongodb/pbm/defs"
 	"github.com/percona/percona-backup-mongodb/pbm/errors"
-	"github.com/percona/percona-backup-mongodb/pbm/log"
 	"github.com/percona/percona-backup-mongodb/pbm/oplog"
 	"github.com/percona/percona-backup-mongodb/pbm/storage"
 	"github.com/percona/percona-backup-mongodb/pbm/util"
@@ -215,127 +212,57 @@ func nativeReplayApplied(logpath string, top bson.Timestamp) (int64, error) {
 		top, logpath)
 }
 
-type nativePITRChunk struct {
-	fname string // full path on the storage
-	start bson.Timestamp
-	end   bson.Timestamp
-	comp  compress.CompressionType
-	size  int64 // object size on the storage
-}
-
-// nativePITRChain picks a contiguous chain of chunks covering [from, to].
-// Chunks may overlap (adjacent chunks share their boundary entry). Starting at
-// `from`, it repeatedly takes the chunk that starts at or before the covered
-// point and reaches furthest, failing on any gap.
-func nativePITRChain(chunks []nativePITRChunk, from, to bson.Timestamp) ([]nativePITRChunk, error) {
-	sorted := make([]nativePITRChunk, len(chunks))
-	copy(sorted, chunks)
-	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i].start.Compare(sorted[j].start) == -1
-	})
-
-	var chain []nativePITRChunk
-	cur := from
-	for i := 0; ; {
-		best := -1
-		for ; i < len(sorted) && sorted[i].start.Compare(cur) <= 0; i++ {
-			if best == -1 || sorted[i].end.Compare(sorted[best].end) == 1 {
-				best = i
-			}
-		}
-		if best == -1 || sorted[best].end.Compare(cur) == -1 ||
-			(len(chain) > 0 && sorted[best].end.Compare(cur) == 0) {
-			return nil, errors.Errorf("no PITR chunk covers %v (target %v)", cur, to)
-		}
-		chain = append(chain, sorted[best])
-		cur = sorted[best].end
-		if cur.Compare(to) >= 0 {
-			return chain, nil
-		}
-	}
-}
-
-// nativePITRChunks lists the replset's PITR chunks on the storage.
-func (r *PhysRestore) nativePITRChunks() ([]nativePITRChunk, error) {
-	rs := util.MakeReverseRSMapFunc(r.rsMap)(r.nodeInfo.SetName)
-	prefix := path.Join(defs.PITRfsPrefix, rs)
-
-	files, err := r.stg.List(prefix, "")
+// nativePITRPreflight runs while the cluster is still up: it gets the PITR
+// chunks reaching the PITR time from the chunks metadata, as the replay runs
+// once the cluster is down, and fails the restore before the datadir is
+// touched if there are none. Whether they cover the snapshot's restore time
+// is checked by the replay, once that time is known.
+func (r *PhysRestore) nativePITRPreflight(ctx context.Context) error {
+	rs := util.MakeReverseRSMapFunc(r.rsMap)(r.rsConf.ID)
+	chunks, err := oplog.PITRGetChunksSlice(ctx, r.leadConn, rs, bson.Timestamp{}, r.nativePITRTS)
 	if err != nil {
-		return nil, errors.Wrapf(err, "list %s", prefix)
+		return errors.Wrap(err, "native pitr: get chunks index")
 	}
 
-	return parseNativePITRChunks(rs, files, r.log), nil
-}
-
-// parseNativePITRChunks parses PITR chunk names listed under pbmPitr/<rs>
-// (<day>/<start>.<end>.oplog[.<compression>]).
-func parseNativePITRChunks(rs string, files []storage.FileInfo, l log.LogEvent) []nativePITRChunk {
-	chunks := make([]nativePITRChunk, 0, len(files))
-	for _, f := range files {
-		m := oplog.MakeChunkMetaFromFilepath(path.Join(rs, f.Name))
-		if m == nil {
-			l.Debug("native pitr: skip %s/%s/%s: not a PITR chunk", defs.PITRfsPrefix, rs, f.Name)
-			continue
-		}
-		chunks = append(chunks, nativePITRChunk{
-			fname: m.FName,
-			start: m.StartTS,
-			end:   m.EndTS,
-			comp:  m.Compression,
-			size:  f.Size,
-		})
-	}
-
-	return chunks
-}
-
-// nativePITRPreflight runs while the cluster is still up: it fails the restore
-// before the datadir is touched if the storage has no chunk chain reaching
-// the PITR time, and logs how far back the chain goes (the snapshot's restore
-// time must be within that range).
-func (r *PhysRestore) nativePITRPreflight() error {
-	chunks, err := r.nativePITRChunks()
+	r.nativePITRChunks, err = nativePITRContiguous(chunks, r.nativePITRTS)
 	if err != nil {
-		return err
-	}
-	if len(chunks) == 0 {
-		return errors.New("native pitr: no PITR chunks found on the storage")
-	}
-
-	from := nativePITRCoverage(chunks, r.nativePITRTS)
-	if _, err := nativePITRChain(chunks, from, r.nativePITRTS); err != nil {
 		return errors.Wrap(err, "native pitr")
 	}
 
-	r.log.Info("native pitr: %d chunk(s) on the storage, contiguous coverage %v - %v; "+
-		"the snapshot's restore time must be within that range", len(chunks), from, r.nativePITRTS)
+	r.log.Info("native pitr: %d chunk(s), contiguous coverage %v - %v; "+
+		"the snapshot's restore time must be within that range",
+		len(r.nativePITRChunks), r.nativePITRChunks[0].StartTS, r.nativePITRTS)
 	return nil
 }
 
-// nativePITRCoverage returns the start of the contiguous chunk coverage that
-// reaches `to` (or `to` itself if no chunk covers it) in a single sorted pass.
-func nativePITRCoverage(chunks []nativePITRChunk, to bson.Timestamp) bson.Timestamp {
-	sorted := make([]nativePITRChunk, len(chunks))
-	copy(sorted, chunks)
-	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i].start.Compare(sorted[j].start) == -1
-	})
-
-	from := to
-	var segStart, segEnd bson.Timestamp
-	for i, c := range sorted {
-		if i == 0 || c.start.Compare(segEnd) == 1 {
-			segStart, segEnd = c.start, c.end
-		} else if c.end.Compare(segEnd) == 1 {
-			segEnd = c.end
-		}
-		if segStart.Compare(to) <= 0 && segEnd.Compare(to) >= 0 {
-			from = segStart
-		}
+// nativePITRContiguous returns the contiguous run of chunks (sorted by
+// start_ts) that reaches `to`.
+func nativePITRContiguous(chunks []oplog.OplogChunk, to bson.Timestamp) ([]oplog.OplogChunk, error) {
+	if len(chunks) == 0 {
+		return nil, errors.New("no chunks found")
+	}
+	last := len(chunks) - 1
+	if chunks[last].EndTS.Compare(to) == -1 {
+		return nil, errors.Errorf("no chunk with the target time, the last chunk ends on %v", chunks[last].EndTS)
 	}
 
-	return from
+	i := last
+	for i > 0 && chunks[i-1].EndTS.Compare(chunks[i].StartTS) >= 0 {
+		i--
+	}
+	return chunks[i:], nil
+}
+
+// nativePITRSelectChunks returns the chunks that overlap [from, to], as
+// oplog.PITRGetChunksSlice selects them.
+func nativePITRSelectChunks(chunks []oplog.OplogChunk, from, to bson.Timestamp) []oplog.OplogChunk {
+	var rv []oplog.OplogChunk
+	for _, c := range chunks {
+		if c.EndTS.Compare(from) >= 0 && c.StartTS.Compare(to) <= 0 {
+			rv = append(rv, c)
+		}
+	}
+	return rv
 }
 
 // oplogEdgeEntry returns the oplog's last (dir -1) or first (dir 1) entry.
@@ -359,12 +286,8 @@ func oplogEdgeEntry(ctx context.Context, oplogColl *mongo.Collection, dir int) (
 func (r *PhysRestore) loadNativePITR(ctx context.Context, c *mongo.Client, from, to bson.Timestamp) error {
 	oplogColl := c.Database("local").Collection("oplog.rs")
 
-	chunks, err := r.nativePITRChunks()
-	if err != nil {
-		return err
-	}
-	chain, err := nativePITRChain(chunks, from, to)
-	if err != nil {
+	chain := nativePITRSelectChunks(r.nativePITRChunks, from, to)
+	if err := checkChunks(r.stg, chain, from, to); err != nil {
 		return errors.Wrap(err, "native pitr")
 	}
 	r.log.Info("native pitr: loading oplog (%v, %v] from %d chunk(s)", from, to, len(chain))
@@ -383,7 +306,7 @@ func (r *PhysRestore) loadNativePITR(ctx context.Context, c *mongo.Client, from,
 			r.log.Info(msg, args...)
 		})
 		if err != nil {
-			return errors.Wrapf(err, "native pitr: chunk %s", ch.fname)
+			return errors.Wrapf(err, "native pitr: chunk %s", ch.FName)
 		}
 		if done {
 			break
@@ -438,10 +361,16 @@ type nativePITRLoader struct {
 // beyond the target is reached.
 func (l *nativePITRLoader) loadChunk(
 	stg storage.Storage,
-	ch nativePITRChunk,
+	ch oplog.OplogChunk,
 	logf func(string, ...any),
 ) (bool, error) {
-	sr, err := stg.SourceReader(ch.fname)
+	// the chunk's size in the metadata isn't the object's size on the storage
+	// (uncompressed when uploaded, compressed after a resync)
+	fi, err := stg.FileStat(ch.FName)
+	if err != nil {
+		return false, errors.Wrap(err, "get object size from the storage")
+	}
+	sr, err := stg.SourceReader(ch.FName)
 	if err != nil {
 		return false, errors.Wrap(err, "get object from the storage")
 	}
@@ -454,13 +383,13 @@ func (l *nativePITRLoader) loadChunk(
 		if _, err := io.Copy(io.Discard, cr); err != nil {
 			return errors.Wrap(err, "read the rest of the object")
 		}
-		if cr.n != ch.size {
-			return errors.Errorf("read %d bytes of the %d-byte object: short read", cr.n, ch.size)
+		if cr.n != fi.Size {
+			return errors.Errorf("read %d bytes of the %d-byte object: short read", cr.n, fi.Size)
 		}
 		return nil
 	}
 
-	rdr, err := compress.Decompress(cr, ch.comp)
+	rdr, err := compress.Decompress(cr, ch.Compression)
 	if err != nil {
 		return false, errors.Wrap(err, "decompress object")
 	}
