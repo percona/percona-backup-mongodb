@@ -8,8 +8,22 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"github.com/percona/percona-backup-mongodb/pbm/errors"
-	"github.com/percona/percona-backup-mongodb/pbm/util"
 )
+
+// RoutingUUIDSelection maps raw collection UUIDs to their selection status.
+// An absent UUID is unresolved. A nil map disables collection and chunk routing selection.
+type RoutingUUIDSelection map[string]bool
+
+// Set records the selection decision for a collection UUID.
+func (s RoutingUUIDSelection) Set(uuid []byte, selected bool) {
+	s[string(uuid)] = selected
+}
+
+// Lookup returns the selection decision and whether the collection UUID is known.
+func (s RoutingUUIDSelection) Lookup(uuid []byte) (bool, bool) {
+	selected, known := s[string(uuid)]
+	return selected, known
+}
 
 func isConfigDatabasesOpSelected(op *Record, includeNS map[string]map[string]bool) bool {
 	// create/drop database and movePrimary ops contain o2._id with the database name
@@ -42,12 +56,16 @@ func isConfigCollectionsOpSelected(op *Record, includeNS map[string]map[string]b
 	return includeNS[db][""] || includeNS[db][coll], nil
 }
 
-func isConfigChunksOpSelected(op *Record, selectedUUIDs util.UuidChunkMap, mdb mDBCl) (bool, error) {
+func isConfigChunksOpSelected(op *Record, routingUUIDs RoutingUUIDSelection, mdb mDBCl) (bool, error) {
 	// Inserts and replacement updates carry the collection UUID.
 	if op.Operation == "i" || op.Operation == "u" {
 		if value, err := bsonutil.FindValueByKey("uuid", &op.Object); err == nil {
 			uuid, ok := value.(bson.Binary)
-			return ok && uuid.Subtype == bson.TypeBinaryUUID && selectedUUIDs.ContainsUUID(uuid.Data), nil
+			if !ok || uuid.Subtype != bson.TypeBinaryUUID {
+				return false, nil
+			}
+			selected, _ := routingUUIDs.Lookup(uuid.Data)
+			return selected, nil
 		}
 	}
 
@@ -72,5 +90,9 @@ func isConfigChunksOpSelected(op *Record, selectedUUIDs util.UuidChunkMap, mdb m
 	if err != nil {
 		return false, err
 	}
-	return uuid.Subtype == bson.TypeBinaryUUID && selectedUUIDs.ContainsUUID(uuid.Data), nil
+	if uuid.Subtype != bson.TypeBinaryUUID {
+		return false, nil
+	}
+	selected, _ := routingUUIDs.Lookup(uuid.Data)
+	return selected, nil
 }

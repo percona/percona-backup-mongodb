@@ -37,7 +37,6 @@ import (
 	pbmidx "github.com/percona/percona-backup-mongodb/pbm/idx"
 	"github.com/percona/percona-backup-mongodb/pbm/restore/phys"
 	"github.com/percona/percona-backup-mongodb/pbm/snapshot"
-	"github.com/percona/percona-backup-mongodb/pbm/util"
 	"github.com/percona/percona-backup-mongodb/pbm/version"
 )
 
@@ -164,7 +163,7 @@ type OplogRestore struct {
 	excludeNS         *ns.Matcher
 	includeNS         map[string]map[string]bool
 	noUUIDns          *ns.Matcher
-	routingUUIDs      util.UuidChunkMap
+	routingUUIDs      RoutingUUIDSelection
 
 	// dist txn prepare entities yet to be committed
 	txnData map[string]Txn
@@ -319,6 +318,10 @@ func (o *OplogRestore) SetIncludeNS(nss []string) {
 	}
 
 	o.includeNS = dbs
+}
+
+func (o *OplogRestore) SetRoutingUUIDs(uuids RoutingUUIDSelection) {
+	o.routingUUIDs = uuids
 }
 
 // SetCloneNS sets all needed data for cloning namespace:

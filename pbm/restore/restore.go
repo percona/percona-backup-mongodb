@@ -302,6 +302,7 @@ type applyOplogOption struct {
 	cloudNS       snapshot.CloneNS
 	unsafe        bool
 	sessUUID      string
+	routingUUIDs  oplog.RoutingUUIDSelection
 	usersAndRoles bool
 }
 
@@ -373,6 +374,7 @@ func applyOplog(
 	}
 	oplogRestore.SetTimeframe(startTS, endTS)
 	oplogRestore.SetIncludeNS(options.nss)
+	oplogRestore.SetRoutingUUIDs(options.routingUUIDs)
 	err = oplogRestore.SetCloneNS(ctx, options.cloudNS)
 	if errors.Is(err, oplog.ErrNoCloningNamespace) {
 		log.Info("cloning namespace doesn't exist so oplog will not be applied")

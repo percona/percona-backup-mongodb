@@ -14,6 +14,7 @@ import (
 	"github.com/percona/percona-backup-mongodb/pbm/compress"
 	"github.com/percona/percona-backup-mongodb/pbm/defs"
 	"github.com/percona/percona-backup-mongodb/pbm/errors"
+	"github.com/percona/percona-backup-mongodb/pbm/oplog"
 	"github.com/percona/percona-backup-mongodb/pbm/storage"
 	"github.com/percona/percona-backup-mongodb/pbm/util"
 )
@@ -273,6 +274,37 @@ func (r *Restore) readConfigCollectionsDump(
 			return err
 		}
 	}
+}
+
+func (r *Restore) readRoutingUUIDs(bcp *backup.BackupMeta, nss []string) (oplog.RoutingUUIDSelection, error) {
+	available, err := fetchAvailability(bcp, r.bcpStg)
+	if err != nil {
+		return nil, err
+	}
+	if !available[collectionsNS] {
+		return oplog.RoutingUUIDSelection{}, nil
+	}
+
+	selected := util.MakeSelectedPred(nss)
+	routingUUIDs := make(oplog.RoutingUUIDSelection)
+	mapRS := util.MakeReverseRSMapFunc(r.rsMap)
+	err = r.readConfigCollectionsDump(bcp, mapRS, func(raw bson.Raw) error {
+		ns, ok := raw.Lookup("_id").StringValueOK()
+		if !ok {
+			return errors.New("invalid or missing namespace _id in config.collections dump")
+		}
+		subtype, uuid, ok := raw.Lookup("uuid").BinaryOK()
+		if !ok || subtype != bson.TypeBinaryUUID || len(uuid) != 16 {
+			return errors.Errorf("invalid or missing UUID for %q in config.collections dump", ns)
+		}
+		routingUUIDs.Set(uuid, selected(ns))
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return routingUUIDs, nil
 }
 
 // configsvrRestoreChunks upserts config.chunks documents for selected namespaces

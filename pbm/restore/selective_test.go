@@ -9,6 +9,8 @@ import (
 
 	"github.com/percona/percona-backup-mongodb/pbm/backup"
 	"github.com/percona/percona-backup-mongodb/pbm/defs"
+	"github.com/percona/percona-backup-mongodb/pbm/storage/fs"
+	"github.com/percona/percona-backup-mongodb/pbm/topo"
 )
 
 func TestFetchAvailability(t *testing.T) {
@@ -63,4 +65,51 @@ func TestFetchAvailability(t *testing.T) {
 			}, got)
 		})
 	}
+}
+
+func TestReadRoutingUUIDs(t *testing.T) {
+	stg, err := fs.New(&fs.Config{Path: t.TempDir()})
+	require.NoError(t, err)
+
+	const dumpName = "backup/cfg/metadata.json"
+	isConfigSrv := true
+	bcp := &backup.BackupMeta{
+		Name: "backup",
+		Replsets: []backup.BackupReplset{
+			{Name: "cfg", IsConfigSvr: &isConfigSrv, DumpName: dumpName},
+		},
+	}
+	manifest := `{"namespaces":[{"db":"config","collection":"collections","size":100}]}`
+	require.NoError(t, stg.Save(dumpName, bytes.NewBufferString(manifest)))
+
+	selected := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("selected00000000")}
+	excluded := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("excluded00000000")}
+	var dump bytes.Buffer
+	for _, doc := range []bson.D{
+		{{"_id", "sales.orders"}, {"uuid", selected}},
+		{{"_id", "sales.items"}, {"uuid", excluded}},
+	} {
+		raw, err := bson.Marshal(doc)
+		require.NoError(t, err)
+		_, err = dump.Write(raw)
+		require.NoError(t, err)
+	}
+	require.NoError(t, stg.Save("backup/cfg/"+defs.ConfigCollectionsNS, &dump))
+
+	r := &Restore{
+		brief:  topo.NodeBrief{SetName: "restored-cfg"},
+		rsMap:  map[string]string{"cfg": "restored-cfg"},
+		bcpStg: stg,
+	}
+	routingUUIDs, err := r.readRoutingUUIDs(bcp, []string{"sales.orders"})
+	require.NoError(t, err)
+	require.Len(t, routingUUIDs, 2)
+
+	isSelected, known := routingUUIDs.Lookup(selected.Data)
+	require.True(t, known)
+	require.True(t, isSelected)
+
+	isSelected, known = routingUUIDs.Lookup(excluded.Data)
+	require.True(t, known)
+	require.False(t, isSelected)
 }

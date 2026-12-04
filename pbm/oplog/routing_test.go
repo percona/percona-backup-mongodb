@@ -13,7 +13,6 @@ import (
 
 	"github.com/percona/percona-backup-mongodb/pbm/defs"
 	"github.com/percona/percona-backup-mongodb/pbm/errors"
-	"github.com/percona/percona-backup-mongodb/pbm/util"
 )
 
 type routingTestMDB struct {
@@ -79,6 +78,27 @@ func TestConfigChunksOpSelectedRequiresChunkID(t *testing.T) {
 	require.Empty(t, mdb.lookups)
 }
 
+func TestSelectiveRoutingReplayWithEmptyCatalog(t *testing.T) {
+	replay := newOplogRestoreTest(nil)
+	replay.nodeInfo.SetName = "cfg"
+	replay.nodeInfo.ConfigSvr = 2
+	replay.SetIncludeNS([]string{"test.selected"})
+	op := Record{
+		Operation: "i",
+		Namespace: defs.ConfigCollectionsNS,
+		Object:    bson.D{{"_id", "test.selected"}},
+	}
+
+	selected, err := replay.isOpSelected(&op)
+	require.NoError(t, err)
+	require.False(t, selected)
+
+	replay.SetRoutingUUIDs(RoutingUUIDSelection{})
+	selected, err = replay.isOpSelected(&op)
+	require.NoError(t, err)
+	require.True(t, selected)
+}
+
 func TestSelectiveRoutingReplaySplitMerge(t *testing.T) {
 	selected := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("selected00000000")}
 	unselected := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("excluded00000000")}
@@ -97,10 +117,10 @@ func TestSelectiveRoutingReplaySplitMerge(t *testing.T) {
 	replay.txnData = make(map[string]Txn)
 	replay.txnCommit = newCQueue(saveLastDistTxns)
 
-	selectedCollection, err := bson.Marshal(bson.D{{"_id", "test.selected"}, {"uuid", selected}})
-	require.NoError(t, err)
-	replay.routingUUIDs = util.NewUUIDChunkSelector()
-	replay.routingUUIDs.Add(selectedCollection)
+	routingUUIDs := make(RoutingUUIDSelection)
+	routingUUIDs.Set(selected.Data, true)
+	routingUUIDs.Set(unselected.Data, false)
+	replay.SetRoutingUUIDs(routingUUIDs)
 
 	session, err := bson.Marshal(bson.D{{"id", selected}})
 	require.NoError(t, err)
