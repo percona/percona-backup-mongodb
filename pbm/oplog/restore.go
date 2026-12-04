@@ -321,10 +321,6 @@ func (o *OplogRestore) SetIncludeNS(nss []string) {
 	o.includeNS = dbs
 }
 
-func (o *OplogRestore) SetRoutingUUIDs(uuids util.UuidChunkMap) {
-	o.routingUUIDs = uuids
-}
-
 // SetCloneNS sets all needed data for cloning namespace:
 // collection names and target namespace UUID
 func (o *OplogRestore) SetCloneNS(ctx context.Context, ns snapshot.CloneNS) error {

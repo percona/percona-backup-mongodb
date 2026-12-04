@@ -99,9 +99,8 @@ func TestSelectiveRoutingReplaySplitMerge(t *testing.T) {
 
 	selectedCollection, err := bson.Marshal(bson.D{{"_id", "test.selected"}, {"uuid", selected}})
 	require.NoError(t, err)
-	routingUUIDs := util.NewUUIDChunkSelector()
-	routingUUIDs.Add(selectedCollection)
-	replay.SetRoutingUUIDs(routingUUIDs)
+	replay.routingUUIDs = util.NewUUIDChunkSelector()
+	replay.routingUUIDs.Add(selectedCollection)
 
 	session, err := bson.Marshal(bson.D{{"id", selected}})
 	require.NoError(t, err)
