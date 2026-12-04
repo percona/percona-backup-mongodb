@@ -198,44 +198,22 @@ func (r *Restore) configsvrRestoreCollections(
 	nss []string,
 	mapRS util.RSMapFunc,
 ) (util.UuidChunkMap, error) {
-	filepath := path.Join(bcp.Name, mapRS(r.brief.SetName), "config.collections"+bcp.Compression.Suffix())
-	rdr, err := r.bcpStg.SourceReader(filepath)
-	if err != nil {
-		return nil, err
-	}
-	defer rdr.Close()
-
-	rdr, err = compress.Decompress(rdr, bcp.Compression)
-	if err != nil {
-		return nil, err
-	}
-
 	chunkSelector := util.NewUUIDChunkSelector()
 	selected := util.MakeSelectedPred(nss)
 
 	models := []mongo.WriteModel{}
-	buf := make([]byte, archive.MaxBSONSize)
-	for {
-		buf, err = archive.ReadBSONBuffer(rdr, buf[:cap(buf)])
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-
-			return nil, err
-		}
-
-		ns := bson.Raw(buf).Lookup("_id").StringValue()
+	err := r.readConfigCollectionsDump(bcp, mapRS, func(raw bson.Raw) error {
+		ns := raw.Lookup("_id").StringValue()
 		if !selected(ns) {
-			continue
+			return nil
 		}
 
-		chunkSelector.Add(bson.Raw(buf))
+		chunkSelector.Add(raw)
 
 		doc := bson.D{}
-		err = bson.Unmarshal(buf, &doc)
+		err := bson.Unmarshal(raw, &doc)
 		if err != nil {
-			return nil, errors.Wrap(err, "unmarshal")
+			return errors.Wrap(err, "unmarshal")
 		}
 
 		model := mongo.NewReplaceOneModel()
@@ -243,6 +221,10 @@ func (r *Restore) configsvrRestoreCollections(
 		model.SetReplacement(doc)
 		model.SetUpsert(true)
 		models = append(models, model)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	if len(models) == 0 {
@@ -255,6 +237,42 @@ func (r *Restore) configsvrRestoreCollections(
 	}
 
 	return chunkSelector, nil
+}
+
+// readConfigCollectionsDump reuses the BSON buffer between calls to visit.
+func (r *Restore) readConfigCollectionsDump(
+	bcp *backup.BackupMeta,
+	mapRS util.RSMapFunc,
+	visit func(bson.Raw) error,
+) error {
+	filepath := path.Join(bcp.Name, mapRS(r.brief.SetName), defs.ConfigCollectionsNS+bcp.Compression.Suffix())
+	src, err := r.bcpStg.SourceReader(filepath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+
+	rdr, err := compress.Decompress(src, bcp.Compression)
+	if err != nil {
+		return err
+	}
+	defer rdr.Close()
+
+	buf := make([]byte, archive.MaxBSONSize)
+	for {
+		buf, err = archive.ReadBSONBuffer(rdr, buf[:cap(buf)])
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+
+		err = visit(bson.Raw(buf))
+		if err != nil {
+			return err
+		}
+	}
 }
 
 // configsvrRestoreChunks upserts config.chunks documents for selected namespaces
