@@ -99,6 +99,68 @@ func TestSelectiveRoutingReplayWithEmptyCatalog(t *testing.T) {
 	require.True(t, selected)
 }
 
+func TestSelectiveRoutingReplayUpdatesUUIDs(t *testing.T) {
+	mdb := newMDBTestClient()
+	replay := newOplogRestoreTest(mdb)
+	replay.nodeInfo.SetName = "cfg"
+	replay.nodeInfo.ConfigSvr = 2
+	replay.SetIncludeNS([]string{"test.selected"})
+	routingUUIDs := make(RoutingUUIDSelection)
+	replay.SetRoutingUUIDs(routingUUIDs)
+	replay.txnData = make(map[string]Txn)
+	replay.txnCommit = newCQueue(saveLastDistTxns)
+
+	requireSelection := func(uuid bson.Binary, wantSelected bool) {
+		t.Helper()
+		selected, known := routingUUIDs.Lookup(uuid.Data)
+		require.True(t, known, "catalog UUID %q", uuid.Data)
+		require.Equal(t, wantSelected, selected, "catalog UUID %q", uuid.Data)
+	}
+
+	selected := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("selected00000000")}
+	excluded := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("excluded00000000")}
+	txnExcluded := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("txnexcluded00000")}
+	require.NoError(t, replay.handleOp(db.Oplog{
+		Operation: "u",
+		Namespace: defs.ConfigCollectionsNS,
+		Query:     bson.D{{"_id", "test.excluded"}},
+		Object:    bson.D{{"_id", "test.excluded"}, {"uuid", excluded}},
+	}))
+	requireSelection(excluded, false)
+
+	selectedDoc := bson.D{{"_id", "test.selected"}, {"uuid", selected}}
+	catalogWrites := bson.A{
+		bson.D{{"op", "i"}, {"ns", defs.ConfigCollectionsNS}, {"o", selectedDoc}},
+		bson.D{
+			{"op", "i"}, {"ns", defs.ConfigCollectionsNS},
+			{"o", bson.D{{"_id", "test.other"}, {"uuid", txnExcluded}}},
+		},
+	}
+	session, err := bson.Marshal(bson.D{{"id", selected}})
+	require.NoError(t, err)
+	replayTxnEntry := func(txnNumber int64, command bson.D) {
+		t.Helper()
+		require.NoError(t, replay.handleOp(db.Oplog{
+			Operation: "c",
+			Namespace: "admin.$cmd",
+			LSID:      session,
+			TxnNumber: &txnNumber,
+			Object:    command,
+		}))
+	}
+
+	replayTxnEntry(1, bson.D{{"applyOps", catalogWrites}, {"prepare", true}})
+	require.Len(t, routingUUIDs, 1, "prepare must not publish the transaction's UUIDs")
+	replayTxnEntry(1, bson.D{{"abortTransaction", 1}})
+	require.Len(t, routingUUIDs, 1, "abort must not publish the transaction's UUIDs")
+
+	replayTxnEntry(2, bson.D{{"applyOps", catalogWrites}})
+	requireSelection(selected, true)
+	requireSelection(txnExcluded, false)
+	require.Len(t, mdb.appliedOps, 1)
+	require.Equal(t, selectedDoc, mdb.appliedOps[0].Object)
+}
+
 func TestSelectiveRoutingReplaySplitMerge(t *testing.T) {
 	selected := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("selected00000000")}
 	unselected := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("excluded00000000")}

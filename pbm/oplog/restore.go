@@ -726,6 +726,8 @@ func (o *OplogRestore) handleOp(oe db.Oplog) error {
 	if err != nil {
 		return err
 	}
+	o.updateRoutingUUIDs(&oe, selected)
+
 	if !selected || !o.isOpForCloning(&oe) || isSessionRoutingOpExcluded(&oe, &o.sessUUID) {
 		return nil
 	}
@@ -1099,6 +1101,8 @@ func (o *OplogRestore) handleNonTxnOp(op db.Oplog) error {
 	if err != nil {
 		return err
 	}
+	o.updateRoutingUUIDs(&op, selected)
+
 	if !selected || !o.isOpForCloning(&op) || isSessionRoutingOpExcluded(&op, &o.sessUUID) {
 		return nil
 	}

@@ -7,6 +7,7 @@ import (
 	"github.com/mongodb/mongo-tools/common/bsonutil"
 	"go.mongodb.org/mongo-driver/v2/bson"
 
+	"github.com/percona/percona-backup-mongodb/pbm/defs"
 	"github.com/percona/percona-backup-mongodb/pbm/errors"
 )
 
@@ -54,6 +55,25 @@ func isConfigCollectionsOpSelected(op *Record, includeNS map[string]map[string]b
 		return false, errors.Errorf("invalid or missing namespace _id in config.collections %q entry", op.Operation)
 	}
 	return includeNS[db][""] || includeNS[db][coll], nil
+}
+
+// updateRoutingUUIDs records the selection decision before an excluded catalog write is discarded.
+func (o *OplogRestore) updateRoutingUUIDs(op *Record, selected bool) {
+	if !o.isSelectiveRoutingOp(op) || op.Namespace != defs.ConfigCollectionsNS {
+		return
+	}
+	if op.Operation != "i" && op.Operation != "u" {
+		return
+	}
+
+	// Inserts and replacement updates carry the UUID in the collection document.
+	value, _ := bsonutil.FindValueByKey("uuid", &op.Object)
+	uuid, ok := value.(bson.Binary)
+	if !ok || uuid.Subtype != bson.TypeBinaryUUID || len(uuid.Data) != 16 {
+		return
+	}
+
+	o.routingUUIDs.Set(uuid.Data, selected)
 }
 
 func isConfigChunksOpSelected(op *Record, routingUUIDs RoutingUUIDSelection, mdb mDBCl) (bool, error) {
