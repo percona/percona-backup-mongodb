@@ -7,7 +7,6 @@ import (
 	"github.com/mongodb/mongo-tools/common/bsonutil"
 	"go.mongodb.org/mongo-driver/v2/bson"
 
-	"github.com/percona/percona-backup-mongodb/pbm/defs"
 	"github.com/percona/percona-backup-mongodb/pbm/errors"
 )
 
@@ -57,23 +56,27 @@ func isConfigCollectionsOpSelected(op *Record, includeNS map[string]map[string]b
 	return includeNS[db][""] || includeNS[db][coll], nil
 }
 
-// updateRoutingUUIDs records the selection decision before an excluded catalog write is discarded.
-func (o *OplogRestore) updateRoutingUUIDs(op *Record, selected bool) {
-	if !o.isSelectiveRoutingOp(op) || op.Namespace != defs.ConfigCollectionsNS {
-		return
-	}
-	if op.Operation != "i" && op.Operation != "u" {
-		return
-	}
-
-	// Inserts and replacement updates carry the UUID in the collection document.
-	value, _ := bsonutil.FindValueByKey("uuid", &op.Object)
+// configCollectionUUID reads the UUID from the catalog document, or returns nil if it is absent or invalid.
+func configCollectionUUID(doc bson.D) []byte {
+	value, _ := bsonutil.FindValueByKey("uuid", &doc)
 	uuid, ok := value.(bson.Binary)
 	if !ok || uuid.Subtype != bson.TypeBinaryUUID || len(uuid.Data) != 16 {
-		return
+		return nil
 	}
 
-	o.routingUUIDs.Set(uuid.Data, selected)
+	return uuid.Data
+}
+
+// resolveRoutingUUID records the selection decision and discards or applies pending chunks.
+// For a selected collection, call it only after the catalog write succeeds.
+func (o *OplogRestore) resolveRoutingUUID(uuid []byte, selected bool) error {
+	o.routingUUIDs.Set(uuid, selected)
+	if !selected {
+		o.pendingChunks.discard(uuid)
+		return nil
+	}
+
+	return o.pendingChunks.apply(uuid, o.handleNonTxnOp)
 }
 
 func isConfigChunksOpSelected(op *Record, routingUUIDs RoutingUUIDSelection, mdb mDBCl) (bool, error) {

@@ -161,6 +161,120 @@ func TestSelectiveRoutingReplayUpdatesUUIDs(t *testing.T) {
 	require.Equal(t, selectedDoc, mdb.appliedOps[0].Object)
 }
 
+func TestSelectiveRoutingReplayPendingChunksAcrossSlices(t *testing.T) {
+	mdb := newMDBTestClient()
+	replay := newPendingChunkReplayTest(mdb)
+	selected := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("selected00000000")}
+	sessions := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("sessions00000000")}
+	unknown := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("unknown000000000")}
+
+	first := configChunkInsert(1, selected)
+	second := configChunkInsert(2, selected)
+	require.NoError(t, applyRoutingOplog(t, replay, first, second))
+	require.Empty(t, mdb.appliedOps)
+
+	// The overlap repeats the second insert. Cleanup then names only the chunk IDs.
+	deleteChunk := func(ts uint32, insert Record) Record {
+		return Record{
+			Timestamp: bson.Timestamp{T: ts},
+			Operation: "d",
+			Namespace: defs.ConfigChunksNS,
+			Object:    insert.Object[:1],
+		}
+	}
+	require.NoError(t, applyRoutingOplog(t, replay, second, deleteChunk(3, second), deleteChunk(4, first)))
+	require.Empty(t, replay.pendingChunks.byUUID, "removing the last chunk releases its queue")
+
+	retryFirst := configChunkInsert(5, selected)
+	retrySecond := configChunkInsert(6, selected)
+	require.NoError(t, applyRoutingOplog(t, replay,
+		retryFirst, retrySecond, configChunkInsert(7, sessions), configChunkInsert(8, unknown)))
+	require.Empty(t, mdb.appliedOps)
+
+	require.NoError(t, applyRoutingOplog(t, replay,
+		configCollectionInsert(9, defs.ConfigSystemSessionsNS, sessions), configChunkInsert(10, sessions)))
+	require.Empty(t, mdb.appliedOps)
+	require.Len(t, replay.pendingChunks.byID, 3, "no session chunks are pending once the owner is known")
+
+	mapping := configCollectionInsert(11, "test.selected", selected)
+	require.NoError(t, applyRoutingOplog(t, replay, mapping))
+	require.Equal(t, []Record{mapping, retryFirst, retrySecond}, mdb.appliedOps)
+	require.Len(t, replay.pendingChunks.byID, 1, "only the chunk with no mapping is still pending")
+}
+
+func TestSelectiveRoutingReplayPendingChunksInTransaction(t *testing.T) {
+	mdb := newMDBTestClient()
+	replay := newPendingChunkReplayTest(mdb)
+	uuid := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("selected00000000")}
+	session, err := bson.Marshal(bson.D{{"id", uuid}})
+	require.NoError(t, err)
+
+	applyTxnEntry := func(ts uint32, txnNumber int64, command bson.D) {
+		t.Helper()
+		require.NoError(t, applyRoutingOplog(t, replay, Record{
+			Timestamp: bson.Timestamp{T: ts},
+			Operation: "c",
+			Namespace: "admin.$cmd",
+			LSID:      session,
+			TxnNumber: &txnNumber,
+			Object:    command,
+		}))
+	}
+
+	mapping := configCollectionInsert(3, "test.selected", uuid)
+	abortedChunk := configChunkInsert(1, uuid)
+	applyTxnEntry(1, 1, bson.D{{"applyOps", []Record{abortedChunk, mapping}}, {"prepare", true}})
+	applyTxnEntry(2, 1, bson.D{{"abortTransaction", 1}})
+	require.Empty(t, mdb.appliedOps)
+
+	chunk := configChunkInsert(3, uuid)
+	applyTxnEntry(3, 2, bson.D{{"applyOps", []Record{chunk, mapping}}})
+	require.Equal(t, []Record{mapping, chunk}, mdb.appliedOps)
+	require.Empty(t, replay.pendingChunks.byID)
+}
+
+func newPendingChunkReplayTest(mdb mDBCl) *OplogRestore {
+	replay := newOplogRestoreTest(mdb)
+	replay.nodeInfo.SetName = "cfg"
+	replay.nodeInfo.ConfigSvr = 2
+	replay.SetIncludeNS([]string{"test.selected"})
+	replay.SetRoutingUUIDs(make(RoutingUUIDSelection))
+	replay.txnData = make(map[string]Txn)
+	replay.txnCommit = newCQueue(saveLastDistTxns)
+	return replay
+}
+
+func configChunkInsert(ts uint32, uuid bson.Binary) Record {
+	return Record{
+		Timestamp: bson.Timestamp{T: ts},
+		Operation: "i",
+		Namespace: defs.ConfigChunksNS,
+		Object:    bson.D{{"_id", bson.NewObjectID()}, {"uuid", uuid}},
+	}
+}
+
+func configCollectionInsert(ts uint32, ns string, uuid bson.Binary) Record {
+	return Record{
+		Timestamp: bson.Timestamp{T: ts},
+		Operation: "i",
+		Namespace: defs.ConfigCollectionsNS,
+		Object:    bson.D{{"_id", ns}, {"uuid", uuid}},
+	}
+}
+
+func applyRoutingOplog(t *testing.T, replay *OplogRestore, entries ...Record) error {
+	t.Helper()
+	var stream bytes.Buffer
+	for _, entry := range entries {
+		data, err := bson.Marshal(entry)
+		require.NoError(t, err)
+		_, err = stream.Write(data)
+		require.NoError(t, err)
+	}
+	_, err := replay.Apply(io.NopCloser(&stream))
+	return err
+}
+
 func TestSelectiveRoutingReplaySplitMerge(t *testing.T) {
 	selected := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("selected00000000")}
 	unselected := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("excluded00000000")}
@@ -189,15 +303,7 @@ func TestSelectiveRoutingReplaySplitMerge(t *testing.T) {
 	splitTxn, mergeTxn := int64(1), int64(2)
 	apply := func(entries ...db.Oplog) error {
 		t.Helper()
-		var stream bytes.Buffer
-		for _, entry := range entries {
-			data, err := bson.Marshal(entry)
-			require.NoError(t, err)
-			_, err = stream.Write(data)
-			require.NoError(t, err)
-		}
-		_, err := replay.Apply(io.NopCloser(&stream))
-		return err
+		return applyRoutingOplog(t, replay, entries...)
 	}
 
 	split := db.Oplog{

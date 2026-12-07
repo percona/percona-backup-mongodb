@@ -164,6 +164,7 @@ type OplogRestore struct {
 	includeNS         map[string]map[string]bool
 	noUUIDns          *ns.Matcher
 	routingUUIDs      RoutingUUIDSelection
+	pendingChunks     chunkBuffer
 
 	// dist txn prepare entities yet to be committed
 	txnData map[string]Txn
@@ -532,6 +533,15 @@ func (o *OplogRestore) isSelectiveRoutingOp(oe *Record) bool {
 	}
 }
 
+func (o *OplogRestore) isSelectiveChunkRoutingOp(oe *Record) bool {
+	return o.isSelectiveRoutingOp(oe) && oe.Namespace == defs.ConfigChunksNS
+}
+
+func (o *OplogRestore) isSelectiveRoutingUUIDSource(oe *Record) bool {
+	return o.isSelectiveRoutingOp(oe) && oe.Namespace == defs.ConfigCollectionsNS &&
+		(oe.Operation == "i" || oe.Operation == "u")
+}
+
 // isSelectiveUserOrRoleOp returns true if selective replay is enabled, user/roles should be restored,
 // and user/role operation relates to one of the included namespaces
 func (o *OplogRestore) isSelectiveUserOrRoleOp(oe *Record) bool {
@@ -722,12 +732,27 @@ func (o *OplogRestore) handleOp(oe db.Oplog) error {
 		return nil
 	}
 
+	if o.isSelectiveChunkRoutingOp(&oe) {
+		buffered, err := o.bufferPendingChunk(&oe)
+		if err != nil {
+			return err
+		}
+		if buffered {
+			return nil
+		}
+	}
+
 	selected, err := o.isOpSelected(&oe)
 	if err != nil {
 		return err
 	}
-	o.updateRoutingUUIDs(&oe, selected)
 
+	if o.isSelectiveRoutingUUIDSource(&oe) && !selected {
+		routingUUID := configCollectionUUID(oe.Object)
+		if routingUUID != nil {
+			return o.resolveRoutingUUID(routingUUID, false)
+		}
+	}
 	if !selected || !o.isOpForCloning(&oe) || isSessionRoutingOpExcluded(&oe, &o.sessUUID) {
 		return nil
 	}
@@ -1097,12 +1122,27 @@ func (o *OplogRestore) handleNonTxnOp(op db.Oplog) error {
 		return nil
 	}
 
+	if o.isSelectiveChunkRoutingOp(&op) {
+		buffered, err := o.bufferPendingChunk(&op)
+		if err != nil {
+			return err
+		}
+		if buffered {
+			return nil
+		}
+	}
+
 	selected, err := o.isOpSelected(&op)
 	if err != nil {
 		return err
 	}
-	o.updateRoutingUUIDs(&op, selected)
 
+	if o.isSelectiveRoutingUUIDSource(&op) && !selected {
+		routingUUID := configCollectionUUID(op.Object)
+		if routingUUID != nil {
+			return o.resolveRoutingUUID(routingUUID, false)
+		}
+	}
 	if !selected || !o.isOpForCloning(&op) || isSessionRoutingOpExcluded(&op, &o.sessUUID) {
 		return nil
 	}
@@ -1311,6 +1351,13 @@ func (o *OplogRestore) handleNonTxnOp(op db.Oplog) error {
 
 	if rename {
 		o.indexCatalog.RenameCollection(renameFrom.DB, renameFrom.Collection, renameTo.DB, renameTo.Collection)
+	}
+
+	if o.isSelectiveRoutingUUIDSource(&op) {
+		routingUUID := configCollectionUUID(op.Object)
+		if routingUUID != nil {
+			return o.resolveRoutingUUID(routingUUID, true)
+		}
 	}
 
 	return nil
