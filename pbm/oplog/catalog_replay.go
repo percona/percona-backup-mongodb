@@ -10,24 +10,24 @@ import (
 	"github.com/percona/percona-backup-mongodb/pbm/errors"
 )
 
-// RoutingUUIDSelection maps raw collection UUIDs to their selection status.
-// An absent UUID is unresolved. A nil map disables collection and chunk routing selection.
-type RoutingUUIDSelection map[string]bool
+// CollectionUUIDFilter is keyed by raw collection UUID. A true value allows catalog replay,
+// a false value skips it, and an absent UUID is unknown.
+type CollectionUUIDFilter map[string]bool
 
 // Set records the selection decision for a collection UUID.
-func (s RoutingUUIDSelection) Set(uuid []byte, selected bool) {
+func (s CollectionUUIDFilter) Set(uuid []byte, selected bool) {
 	s[string(uuid)] = selected
 }
 
 // Lookup returns the selection decision and whether the collection UUID is known.
-func (s RoutingUUIDSelection) Lookup(uuid []byte) (bool, bool) {
+func (s CollectionUUIDFilter) Lookup(uuid []byte) (bool, bool) {
 	selected, known := s[string(uuid)]
 	return selected, known
 }
 
 // selectiveCatalogState tracks collection UUID decisions and buffers chunks for unknown owners.
 type selectiveCatalogState struct {
-	routingUUIDs  RoutingUUIDSelection
+	filter        CollectionUUIDFilter
 	pendingChunks chunkBuffer
 }
 
@@ -73,10 +73,10 @@ func configCollectionUUID(doc bson.D) []byte {
 	return uuid.Data
 }
 
-// resolveRoutingUUID records the selection decision and discards or applies pending chunks.
+// resolveUUID records the selection decision and discards or applies pending chunks.
 // For a selected collection, call it only after the catalog write succeeds.
-func (s *selectiveCatalogState) resolveRoutingUUID(uuid []byte, selected bool, applyOp func(Record) error) error {
-	s.routingUUIDs.Set(uuid, selected)
+func (s *selectiveCatalogState) resolveUUID(uuid []byte, selected bool, applyOp func(Record) error) error {
+	s.filter.Set(uuid, selected)
 	if !selected {
 		s.pendingChunks.discard(uuid)
 		return nil
@@ -93,7 +93,7 @@ func (s *selectiveCatalogState) isConfigChunksOpSelected(op *Record, mdb mDBCl) 
 			if !ok || uuid.Subtype != bson.TypeBinaryUUID {
 				return false, nil
 			}
-			selected, _ := s.routingUUIDs.Lookup(uuid.Data)
+			selected, _ := s.filter.Lookup(uuid.Data)
 			return selected, nil
 		}
 	}
@@ -122,6 +122,6 @@ func (s *selectiveCatalogState) isConfigChunksOpSelected(op *Record, mdb mDBCl) 
 	if uuid.Subtype != bson.TypeBinaryUUID {
 		return false, nil
 	}
-	selected, _ := s.routingUUIDs.Lookup(uuid.Data)
+	selected, _ := s.filter.Lookup(uuid.Data)
 	return selected, nil
 }

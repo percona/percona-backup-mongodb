@@ -1681,9 +1681,9 @@ func (r *Restore) applyOplog(
 	}
 
 	if util.IsSelective(options.nss) && bcp != nil && r.nodeInfo.IsConfigSrv() {
-		options.routingUUIDs, err = r.readRoutingUUIDs(bcp, options.nss)
+		options.catalogFilter, err = r.readCatalogFilter(bcp, options.nss)
 		if err != nil {
-			return errors.Wrap(err, "read routing UUIDs for oplog replay")
+			return errors.Wrap(err, "read catalog filter for oplog replay")
 		}
 	}
 

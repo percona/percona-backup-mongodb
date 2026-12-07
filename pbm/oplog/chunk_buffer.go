@@ -111,7 +111,7 @@ func (s *selectiveCatalogState) bufferPendingChunk(op *Record) (bool, error) {
 		if !ok || uuid.Subtype != bson.TypeBinaryUUID || len(uuid.Data) != 16 {
 			return false, nil
 		}
-		if _, known := s.routingUUIDs.Lookup(uuid.Data); known {
+		if _, known := s.filter.Lookup(uuid.Data); known {
 			return false, nil
 		}
 

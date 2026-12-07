@@ -67,7 +67,7 @@ func TestFetchAvailability(t *testing.T) {
 	}
 }
 
-func TestReadRoutingUUIDs(t *testing.T) {
+func TestReadCatalogFilter(t *testing.T) {
 	stg, err := fs.New(&fs.Config{Path: t.TempDir()})
 	require.NoError(t, err)
 
@@ -84,32 +84,31 @@ func TestReadRoutingUUIDs(t *testing.T) {
 
 	selected := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("selected00000000")}
 	excluded := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("excluded00000000")}
-	var dump bytes.Buffer
+	var dump []byte
 	for _, doc := range []bson.D{
 		{{"_id", "sales.orders"}, {"uuid", selected}},
 		{{"_id", "sales.items"}, {"uuid", excluded}},
 	} {
 		raw, err := bson.Marshal(doc)
 		require.NoError(t, err)
-		_, err = dump.Write(raw)
-		require.NoError(t, err)
+		dump = append(dump, raw...)
 	}
-	require.NoError(t, stg.Save("backup/cfg/"+defs.ConfigCollectionsNS, &dump))
+	require.NoError(t, stg.Save("backup/cfg/"+defs.ConfigCollectionsNS, bytes.NewReader(dump)))
 
 	r := &Restore{
 		brief:  topo.NodeBrief{SetName: "restored-cfg"},
 		rsMap:  map[string]string{"cfg": "restored-cfg"},
 		bcpStg: stg,
 	}
-	routingUUIDs, err := r.readRoutingUUIDs(bcp, []string{"sales.orders"})
+	filter, err := r.readCatalogFilter(bcp, []string{"sales.orders"})
 	require.NoError(t, err)
-	require.Len(t, routingUUIDs, 2)
+	require.Len(t, filter, 2)
 
-	isSelected, known := routingUUIDs.Lookup(selected.Data)
+	isSelected, known := filter.Lookup(selected.Data)
 	require.True(t, known)
 	require.True(t, isSelected)
 
-	isSelected, known = routingUUIDs.Lookup(excluded.Data)
+	isSelected, known = filter.Lookup(excluded.Data)
 	require.True(t, known)
 	require.False(t, isSelected)
 }
