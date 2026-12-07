@@ -320,16 +320,6 @@ func (o *OplogRestore) SetIncludeNS(nss []string) {
 	o.includeNS = dbs
 }
 
-// SetCatalogFilter seeds the collection filter before selective catalog replay.
-// A nil filter disables selective replay of config.collections and config.chunks.
-func (o *OplogRestore) SetCatalogFilter(filter CollectionUUIDFilter) {
-	if filter == nil {
-		o.catalogState = nil
-		return
-	}
-	o.catalogState = &selectiveCatalogState{filter: filter}
-}
-
 // SetCloneNS sets all needed data for cloning namespace:
 // collection names and target namespace UUID
 func (o *OplogRestore) SetCloneNS(ctx context.Context, ns snapshot.CloneNS) error {
@@ -633,7 +623,7 @@ func (o *OplogRestore) isCatalogOpSelected(op *Record) (bool, error) {
 	case defs.ConfigCollectionsNS:
 		return isConfigCollectionsOpSelected(op, o.includeNS)
 	case defs.ConfigChunksNS:
-		return o.catalogState.isConfigChunksOpSelected(op, o.mdb)
+		return isConfigChunksOpSelected(op, o.catalogState, o.mdb)
 	default:
 		return false, nil
 	}

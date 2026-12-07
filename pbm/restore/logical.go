@@ -1680,10 +1680,10 @@ func (r *Restore) applyOplog(
 		return errors.Wrap(err, "define mongo version")
 	}
 
-	if util.IsSelective(options.nss) && bcp != nil && r.nodeInfo.IsConfigSrv() {
-		options.catalogFilter, err = r.readCatalogFilter(bcp, options.nss)
+	if bcp != nil && r.nodeInfo.IsConfigSrv() && util.IsSelective(options.nss) {
+		options.catalog, err = r.readCatalogCollections(bcp)
 		if err != nil {
-			return errors.Wrap(err, "read catalog filter for oplog replay")
+			return errors.Wrap(err, "read catalog collections for oplog replay")
 		}
 	}
 

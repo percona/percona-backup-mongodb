@@ -276,17 +276,16 @@ func (r *Restore) readConfigCollectionsDump(
 	}
 }
 
-func (r *Restore) readCatalogFilter(bcp *backup.BackupMeta, nss []string) (oplog.CollectionUUIDFilter, error) {
+func (r *Restore) readCatalogCollections(bcp *backup.BackupMeta) ([]oplog.CatalogCollection, error) {
 	available, err := fetchAvailability(bcp, r.bcpStg)
 	if err != nil {
 		return nil, err
 	}
 	if !available[collectionsNS] {
-		return oplog.CollectionUUIDFilter{}, nil
+		return nil, nil
 	}
 
-	selected := util.MakeSelectedPred(nss)
-	filter := make(oplog.CollectionUUIDFilter)
+	var catalog []oplog.CatalogCollection
 	mapRS := util.MakeReverseRSMapFunc(r.rsMap)
 	err = r.readConfigCollectionsDump(bcp, mapRS, func(raw bson.Raw) error {
 		ns, ok := raw.Lookup("_id").StringValueOK()
@@ -297,14 +296,14 @@ func (r *Restore) readCatalogFilter(bcp *backup.BackupMeta, nss []string) (oplog
 		if !ok || subtype != bson.TypeBinaryUUID || len(uuid) != 16 {
 			return errors.Errorf("invalid or missing UUID for %q in config.collections dump", ns)
 		}
-		filter.Set(uuid, selected(ns))
+		catalog = append(catalog, oplog.CatalogCollection{Namespace: ns, UUID: [16]byte(uuid)})
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	return filter, nil
+	return catalog, nil
 }
 
 // configsvrRestoreChunks upserts config.chunks documents for selected namespaces

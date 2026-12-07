@@ -9,6 +9,7 @@ import (
 
 	"github.com/percona/percona-backup-mongodb/pbm/backup"
 	"github.com/percona/percona-backup-mongodb/pbm/defs"
+	"github.com/percona/percona-backup-mongodb/pbm/oplog"
 	"github.com/percona/percona-backup-mongodb/pbm/storage/fs"
 	"github.com/percona/percona-backup-mongodb/pbm/topo"
 )
@@ -67,7 +68,7 @@ func TestFetchAvailability(t *testing.T) {
 	}
 }
 
-func TestReadCatalogFilter(t *testing.T) {
+func TestReadCatalogCollections(t *testing.T) {
 	stg, err := fs.New(&fs.Config{Path: t.TempDir()})
 	require.NoError(t, err)
 
@@ -82,12 +83,12 @@ func TestReadCatalogFilter(t *testing.T) {
 	manifest := `{"namespaces":[{"db":"config","collection":"collections","size":100}]}`
 	require.NoError(t, stg.Save(dumpName, bytes.NewBufferString(manifest)))
 
-	selected := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("selected00000000")}
-	excluded := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("excluded00000000")}
+	orders := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("orders0000000000")}
+	items := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("items00000000000")}
 	var dump []byte
 	for _, doc := range []bson.D{
-		{{"_id", "sales.orders"}, {"uuid", selected}},
-		{{"_id", "sales.items"}, {"uuid", excluded}},
+		{{"_id", "sales.orders"}, {"uuid", orders}},
+		{{"_id", "sales.items"}, {"uuid", items}},
 	} {
 		raw, err := bson.Marshal(doc)
 		require.NoError(t, err)
@@ -100,15 +101,10 @@ func TestReadCatalogFilter(t *testing.T) {
 		rsMap:  map[string]string{"cfg": "restored-cfg"},
 		bcpStg: stg,
 	}
-	filter, err := r.readCatalogFilter(bcp, []string{"sales.orders"})
+	catalog, err := r.readCatalogCollections(bcp)
 	require.NoError(t, err)
-	require.Len(t, filter, 2)
-
-	isSelected, known := filter.Lookup(selected.Data)
-	require.True(t, known)
-	require.True(t, isSelected)
-
-	isSelected, known = filter.Lookup(excluded.Data)
-	require.True(t, known)
-	require.False(t, isSelected)
+	require.ElementsMatch(t, []oplog.CatalogCollection{
+		{Namespace: "sales.orders", UUID: [16]byte(orders.Data)},
+		{Namespace: "sales.items", UUID: [16]byte(items.Data)},
+	}, catalog)
 }

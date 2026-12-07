@@ -13,8 +13,22 @@ import (
 
 // selectiveCatalogState tracks collection UUID decisions and buffers chunks for unknown owners.
 type selectiveCatalogState struct {
-	filter        CollectionUUIDFilter
+	filter        collectionUUIDFilter
 	pendingChunks chunkBuffer
+}
+
+func newSelectiveCatalogState(
+	catalog []CatalogCollection,
+	includeNS map[string]map[string]bool,
+) *selectiveCatalogState {
+	filter := make(collectionUUIDFilter, len(catalog))
+	for _, collection := range catalog {
+		db, coll, _ := strings.Cut(collection.Namespace, ".")
+		colls := includeNS[db]
+		selected := colls[""] || colls[coll]
+		filter.set(collection.UUID[:], selected)
+	}
+	return &selectiveCatalogState{filter: filter}
 }
 
 // bufferPendingChunk buffers selective config.chunks inserts only when their collection UUID is unknown.
@@ -29,7 +43,7 @@ func (s *selectiveCatalogState) bufferPendingChunk(op *Record) (bool, error) {
 		if !ok || uuid.Subtype != bson.TypeBinaryUUID || len(uuid.Data) != 16 {
 			return false, nil
 		}
-		if _, known := s.filter.Lookup(uuid.Data); known {
+		if _, known := s.filter.lookup(uuid.Data); known {
 			return false, nil
 		}
 
@@ -52,51 +66,15 @@ func (s *selectiveCatalogState) bufferPendingChunk(op *Record) (bool, error) {
 	}
 }
 
-func (s *selectiveCatalogState) isConfigChunksOpSelected(op *Record, mdb mDBCl) (bool, error) {
-	// Inserts and replacement updates carry the collection UUID.
-	if op.Operation == "i" || op.Operation == "u" {
-		if value, err := bsonutil.FindValueByKey("uuid", &op.Object); err == nil {
-			uuid, ok := value.(bson.Binary)
-			if !ok || uuid.Subtype != bson.TypeBinaryUUID {
-				return false, nil
-			}
-			selected, _ := s.filter.Lookup(uuid.Data)
-			return selected, nil
-		}
-	}
-
-	// For an update without a UUID or a delete, look up the chunk by _id.
-	var idDoc *bson.D
-	switch op.Operation {
-	case "u":
-		idDoc = &op.Query
-	case "d":
-		idDoc = &op.Object
-	default:
-		return false, nil
-	}
-
-	value, _ := bsonutil.FindValueByKey("_id", idDoc)
-	chunkID, ok := value.(bson.ObjectID)
-	if !ok {
-		return false, errors.Errorf("invalid or missing chunk _id in config.chunks %q entry", op.Operation)
-	}
-
-	uuid, err := mdb.getChunkUUID(context.TODO(), chunkID)
-	if err != nil {
-		return false, err
-	}
-	if uuid.Subtype != bson.TypeBinaryUUID {
-		return false, nil
-	}
-	selected, _ := s.filter.Lookup(uuid.Data)
-	return selected, nil
+func (s *selectiveCatalogState) isUUIDSelected(uuid []byte) bool {
+	selected, _ := s.filter.lookup(uuid)
+	return selected
 }
 
 // resolveUUID records the selection decision and discards or applies pending chunks.
 // For a selected collection, call it only after the catalog write succeeds.
 func (s *selectiveCatalogState) resolveUUID(uuid []byte, selected bool, applyOp func(Record) error) error {
-	s.filter.Set(uuid, selected)
+	s.filter.set(uuid, selected)
 	if !selected {
 		s.pendingChunks.discard(uuid)
 		return nil
@@ -133,7 +111,19 @@ func isConfigCollectionsOpSelected(op *Record, includeNS map[string]map[string]b
 	if !ok || db == "" || coll == "" {
 		return false, errors.Errorf("invalid or missing namespace _id in config.collections %q entry", op.Operation)
 	}
-	return includeNS[db][""] || includeNS[db][coll], nil
+	colls := includeNS[db]
+	return colls[""] || colls[coll], nil
+}
+
+func isConfigChunksOpSelected(op *Record, state *selectiveCatalogState, mdb mDBCl) (bool, error) {
+	uuid, err := configChunkUUID(op, mdb)
+	if err != nil {
+		return false, err
+	}
+	if uuid == nil {
+		return false, nil
+	}
+	return state.isUUIDSelected(uuid), nil
 }
 
 // configCollectionUUID reads the UUID from the catalog document, or returns nil if it is absent or invalid.
@@ -147,18 +137,75 @@ func configCollectionUUID(doc bson.D) []byte {
 	return uuid.Data
 }
 
-// CollectionUUIDFilter is keyed by raw collection UUID. A true value allows catalog replay,
-// a false value skips it, and an absent UUID is unknown.
-type CollectionUUIDFilter map[string]bool
+// configChunkUUID returns the collection UUID for a chunk operation, or nil if it cannot be determined.
+func configChunkUUID(op *Record, mdb mDBCl) ([]byte, error) {
+	// Inserts and replacement updates carry the collection UUID.
+	if op.Operation == "i" || op.Operation == "u" {
+		if value, err := bsonutil.FindValueByKey("uuid", &op.Object); err == nil {
+			uuid, ok := value.(bson.Binary)
+			if !ok || uuid.Subtype != bson.TypeBinaryUUID {
+				return nil, nil
+			}
+			return uuid.Data, nil
+		}
+	}
 
-// Set records the selection decision for a collection UUID.
-func (s CollectionUUIDFilter) Set(uuid []byte, selected bool) {
-	s[string(uuid)] = selected
+	// For an update without a UUID or a delete, look up the chunk by _id.
+	var idDoc *bson.D
+	switch op.Operation {
+	case "u":
+		idDoc = &op.Query
+	case "d":
+		idDoc = &op.Object
+	default:
+		return nil, nil
+	}
+
+	value, _ := bsonutil.FindValueByKey("_id", idDoc)
+	chunkID, ok := value.(bson.ObjectID)
+	if !ok {
+		return nil, errors.Errorf("invalid or missing chunk _id in config.chunks %q entry", op.Operation)
+	}
+
+	uuid, err := mdb.getChunkUUID(context.TODO(), chunkID)
+	if err != nil {
+		return nil, err
+	}
+	if uuid.Subtype != bson.TypeBinaryUUID {
+		return nil, nil
+	}
+	return uuid.Data, nil
 }
 
-// Lookup returns the selection decision and whether the collection UUID is known.
-func (s CollectionUUIDFilter) Lookup(uuid []byte) (bool, bool) {
-	selected, known := s[string(uuid)]
+// CatalogCollection identifies a collection in the backup's config.collections dump.
+type CatalogCollection struct {
+	Namespace string
+	UUID      [16]byte
+}
+
+// ConfigureCatalogReplay initializes selective catalog state on the config server.
+// Call it after SetIncludeNS so the archive and oplog use the same namespace selection.
+// It records excluded collections too, so their chunks are skipped instead of buffered.
+// A nil or empty catalog starts replay with no known collection UUIDs.
+func (o *OplogRestore) ConfigureCatalogReplay(catalog []CatalogCollection) {
+	if !o.nodeInfo.IsConfigSrv() || !o.isSelective() {
+		o.catalogState = nil
+		return
+	}
+
+	o.catalogState = newSelectiveCatalogState(catalog, o.includeNS)
+}
+
+// collectionUUIDFilter is keyed by raw collection UUID. False means excluded;
+// an absent UUID is unknown.
+type collectionUUIDFilter map[string]bool
+
+func (f collectionUUIDFilter) set(uuid []byte, selected bool) {
+	f[string(uuid)] = selected
+}
+
+func (f collectionUUIDFilter) lookup(uuid []byte) (bool, bool) {
+	selected, known := f[string(uuid)]
 	return selected, known
 }
 

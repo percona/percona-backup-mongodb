@@ -35,12 +35,11 @@ func TestConfigCollectionsOpSelectedRequiresNamespaceID(t *testing.T) {
 	require.ErrorContains(t, err, "invalid or missing namespace _id")
 }
 
-func TestConfigChunksOpSelectedRequiresChunkID(t *testing.T) {
+func TestConfigChunkUUIDRequiresChunkID(t *testing.T) {
 	mdb := &catalogTestMDB{}
-	state := &selectiveCatalogState{}
 
 	missingID := Record{Operation: "d", Namespace: defs.ConfigChunksNS}
-	_, err := state.isConfigChunksOpSelected(&missingID, mdb)
+	_, err := configChunkUUID(&missingID, mdb)
 	require.ErrorContains(t, err, "invalid or missing chunk _id")
 
 	wrongIDType := Record{
@@ -48,13 +47,13 @@ func TestConfigChunksOpSelectedRequiresChunkID(t *testing.T) {
 		Namespace: defs.ConfigChunksNS,
 		Query:     bson.D{{"_id", "not-an-object-id"}},
 	}
-	_, err = state.isConfigChunksOpSelected(&wrongIDType, mdb)
+	_, err = configChunkUUID(&wrongIDType, mdb)
 	require.ErrorContains(t, err, "invalid or missing chunk _id")
 	require.Empty(t, mdb.lookups)
 }
 
 func TestSelectiveCatalogReplayWithEmptyCatalog(t *testing.T) {
-	replay := newCatalogReplayTest(nil, nil)
+	replay := newCatalogReplayTest(nil)
 	op := Record{
 		Operation: "i",
 		Namespace: defs.ConfigCollectionsNS,
@@ -65,7 +64,7 @@ func TestSelectiveCatalogReplayWithEmptyCatalog(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, selected)
 
-	replay.SetCatalogFilter(CollectionUUIDFilter{})
+	replay.ConfigureCatalogReplay(nil)
 	selected, err = replay.isOpSelected(&op)
 	require.NoError(t, err)
 	require.True(t, selected)
@@ -73,8 +72,8 @@ func TestSelectiveCatalogReplayWithEmptyCatalog(t *testing.T) {
 
 func TestSelectiveCatalogReplayLearnsExcludedReplacement(t *testing.T) {
 	mdb := newMDBTestClient()
-	filter := make(CollectionUUIDFilter)
-	replay := newCatalogReplayTest(mdb, filter)
+	replay := newCatalogReplayTest(mdb)
+	replay.ConfigureCatalogReplay(nil)
 	excluded := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("excluded00000000")}
 
 	require.NoError(t, replay.handleOp(Record{
@@ -83,7 +82,7 @@ func TestSelectiveCatalogReplayLearnsExcludedReplacement(t *testing.T) {
 		Query:     bson.D{{"_id", "test.excluded"}},
 		Object:    bson.D{{"_id", "test.excluded"}, {"uuid", excluded}},
 	}))
-	selected, known := filter.Lookup(excluded.Data)
+	selected, known := replay.catalogState.filter.lookup(excluded.Data)
 	require.True(t, known)
 	require.False(t, selected)
 	require.Empty(t, mdb.appliedOps)
@@ -91,7 +90,8 @@ func TestSelectiveCatalogReplayLearnsExcludedReplacement(t *testing.T) {
 
 func TestSelectiveCatalogReplayPendingChunksAcrossSlices(t *testing.T) {
 	mdb := newMDBTestClient()
-	replay := newCatalogReplayTest(mdb, make(CollectionUUIDFilter))
+	replay := newCatalogReplayTest(mdb)
+	replay.ConfigureCatalogReplay(nil)
 	selected := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("selected00000000")}
 	sessions := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("sessions00000000")}
 	unknown := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("unknown000000000")}
@@ -131,8 +131,8 @@ func TestSelectiveCatalogReplayPendingChunksAcrossSlices(t *testing.T) {
 
 func TestSelectiveCatalogReplayPendingChunksInTransaction(t *testing.T) {
 	mdb := newMDBTestClient()
-	filter := make(CollectionUUIDFilter)
-	replay := newCatalogReplayTest(mdb, filter)
+	replay := newCatalogReplayTest(mdb)
+	replay.ConfigureCatalogReplay(nil)
 	uuid := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("selected00000000")}
 	excluded := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("excluded00000000")}
 	session, err := bson.Marshal(bson.D{{"id", uuid}})
@@ -152,9 +152,9 @@ func TestSelectiveCatalogReplayPendingChunksInTransaction(t *testing.T) {
 
 	abortedWrites := []Record{configChunkInsert(1, uuid), configCollectionInsert(1, "test.selected", uuid)}
 	applyTxnEntry(1, 1, bson.D{{"applyOps", abortedWrites}, {"prepare", true}})
-	require.Empty(t, filter, "prepare must not publish the transaction's UUIDs")
+	require.Empty(t, replay.catalogState.filter, "prepare must not publish the transaction's UUIDs")
 	applyTxnEntry(2, 1, bson.D{{"abortTransaction", 1}})
-	require.Empty(t, filter, "abort must not publish the transaction's UUIDs")
+	require.Empty(t, replay.catalogState.filter, "abort must not publish the transaction's UUIDs")
 
 	chunk := configChunkInsert(3, uuid)
 	mapping := configCollectionInsert(3, "test.selected", uuid)
@@ -166,18 +166,17 @@ func TestSelectiveCatalogReplayPendingChunksInTransaction(t *testing.T) {
 	}
 	applyTxnEntry(3, 2, bson.D{{"applyOps", committedWrites}})
 	require.Equal(t, []Record{mapping, chunk}, mdb.appliedOps)
-	selected, known := filter.Lookup(excluded.Data)
+	selected, known := replay.catalogState.filter.lookup(excluded.Data)
 	require.True(t, known)
 	require.False(t, selected)
 	require.Empty(t, replay.catalogState.pendingChunks.byID)
 }
 
-func newCatalogReplayTest(mdb mDBCl, filter CollectionUUIDFilter) *OplogRestore {
+func newCatalogReplayTest(mdb mDBCl) *OplogRestore {
 	replay := newOplogRestoreTest(mdb)
 	replay.nodeInfo.SetName = "cfg"
 	replay.nodeInfo.ConfigSvr = 2
 	replay.SetIncludeNS([]string{"test.selected"})
-	replay.SetCatalogFilter(filter)
 	replay.txnData = make(map[string]Txn)
 	replay.txnCommit = newCQueue(saveLastDistTxns)
 	return replay
@@ -224,10 +223,11 @@ func TestSelectiveCatalogReplaySplitMerge(t *testing.T) {
 		mdbTestClient: newMDBTestClient(),
 		chunks:        map[bson.ObjectID]bson.Binary{first: selected, other: unselected},
 	}
-	filter := make(CollectionUUIDFilter)
-	filter.Set(selected.Data, true)
-	filter.Set(unselected.Data, false)
-	replay := newCatalogReplayTest(mdb, filter)
+	replay := newCatalogReplayTest(mdb)
+	replay.ConfigureCatalogReplay([]CatalogCollection{
+		{Namespace: "test.selected", UUID: [16]byte(selected.Data)},
+		{Namespace: "test.excluded", UUID: [16]byte(unselected.Data)},
+	})
 
 	session, err := bson.Marshal(bson.D{{"id", selected}})
 	require.NoError(t, err)
@@ -261,6 +261,7 @@ func TestSelectiveCatalogReplaySplitMerge(t *testing.T) {
 	require.NoError(t, apply(split))
 	require.Equal(t, []Record{splitUpdate, splitInsert}, mdb.appliedOps)
 	require.Empty(t, mdb.lookups)
+	require.Empty(t, replay.catalogState.pendingChunks.byID, "excluded archived UUIDs are known and skipped")
 
 	// UUID lookups during the merge see the catalog after the split.
 	mdb.chunks[second] = selected
