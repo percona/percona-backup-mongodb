@@ -8,6 +8,7 @@ import (
 	"github.com/mongodb/mongo-tools/common/bsonutil"
 	"go.mongodb.org/mongo-driver/v2/bson"
 
+	"github.com/percona/percona-backup-mongodb/pbm/defs"
 	"github.com/percona/percona-backup-mongodb/pbm/errors"
 )
 
@@ -84,6 +85,51 @@ func (s *selectiveCatalogState) selectUUID(uuid []byte, applyOp func(Record) err
 	return s.pendingChunks.apply(uuid, applyOp)
 }
 
+func (o *OplogRestore) isSelectiveCollectionRoutingEnabled() bool {
+	return o.isSelective() && o.nodeInfo.IsConfigSrv() && o.catalogState != nil
+}
+
+func (o *OplogRestore) isSelectiveConfigDatabaseOp(op *Record) bool {
+	return o.isSelective() && o.nodeInfo.IsConfigSrv() && op.Namespace == defs.ConfigDatabasesNS
+}
+
+func (o *OplogRestore) isSelectiveCollectionRoutingOp(op *Record) bool {
+	if !o.isSelectiveCollectionRoutingEnabled() {
+		return false
+	}
+
+	return op.Namespace == defs.ConfigCollectionsNS || op.Namespace == defs.ConfigChunksNS
+}
+
+func (o *OplogRestore) isSelectiveConfigCollectionOp(op *Record) bool {
+	if !o.isSelectiveCollectionRoutingEnabled() {
+		return false
+	}
+
+	return op.Namespace == defs.ConfigCollectionsNS
+}
+
+func (o *OplogRestore) isSelectiveConfigChunkOp(op *Record) bool {
+	if !o.isSelectiveCollectionRoutingEnabled() {
+		return false
+	}
+
+	return op.Namespace == defs.ConfigChunksNS
+}
+
+func (o *OplogRestore) isCatalogOpSelected(op *Record) (bool, error) {
+	switch op.Namespace {
+	case defs.ConfigDatabasesNS:
+		return isConfigDatabasesOpSelected(op, o.includeNS), nil
+	case defs.ConfigCollectionsNS:
+		return isConfigCollectionsOpSelected(op, o.includeNS)
+	case defs.ConfigChunksNS:
+		return isConfigChunksOpSelected(op, o.catalogState, o.mdb)
+	default:
+		return false, nil
+	}
+}
+
 func isConfigDatabasesOpSelected(op *Record, includeNS map[string]map[string]bool) bool {
 	// create/drop database and movePrimary ops contain o2._id with the database name
 	value, _ := bsonutil.FindValueByKey("_id", &op.Query)
@@ -127,9 +173,17 @@ func isConfigChunksOpSelected(op *Record, state *selectiveCatalogState, mdb mDBC
 	return state.isUUIDSelected(uuid), nil
 }
 
-// configCollectionUUID reads the UUID from the catalog document, or returns nil if it is absent or invalid.
-func configCollectionUUID(doc bson.D) []byte {
-	value, _ := bsonutil.FindValueByKey("uuid", &doc)
+// configCollectionWriteUUID reads the UUID from a config.collections insert or update during selective replay.
+// It returns nil if the entry does not supply a valid collection UUID.
+func (o *OplogRestore) configCollectionWriteUUID(op *Record) []byte {
+	if !o.isSelectiveConfigCollectionOp(op) {
+		return nil
+	}
+	if op.Operation != "i" && op.Operation != "u" {
+		return nil
+	}
+
+	value, _ := bsonutil.FindValueByKey("uuid", &op.Object)
 	uuid, ok := value.(bson.Binary)
 	if !ok || uuid.Subtype != bson.TypeBinaryUUID || len(uuid.Data) != 16 {
 		return nil

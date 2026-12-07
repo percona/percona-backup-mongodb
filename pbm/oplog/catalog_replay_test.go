@@ -129,6 +129,22 @@ func TestSelectiveCatalogReplayPendingChunksAcrossSlices(t *testing.T) {
 	require.Len(t, replay.catalogState.pendingChunks.byID, 1, "only the chunk with no mapping is still pending")
 }
 
+func TestSelectiveCatalogReplayFailedCatalogWrite(t *testing.T) {
+	mdb := newMDBTestClient()
+	replay := newCatalogReplayTest(mdb)
+	replay.ConfigureCatalogReplay(nil)
+	uuid := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("selected00000000")}
+	require.NoError(t, applyCatalogOplog(t, replay, configChunkInsert(1, uuid)))
+
+	mdb.applyErr = errors.New("catalog write failed")
+	mapping := configCollectionInsert(2, "test.selected", uuid)
+	require.ErrorIs(t, applyCatalogOplog(t, replay, mapping), mdb.applyErr)
+	require.Equal(t, []Record{mapping}, mdb.appliedOps, "only the catalog write should be attempted")
+
+	_, known := replay.catalogState.filter.lookup(uuid.Data)
+	require.False(t, known, "a failed catalog write must not publish the UUID")
+}
+
 func TestSelectiveCatalogReplayPendingChunksInTransaction(t *testing.T) {
 	mdb := newMDBTestClient()
 	replay := newCatalogReplayTest(mdb)

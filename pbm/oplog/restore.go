@@ -513,37 +513,6 @@ func (o *OplogRestore) isSelective() bool {
 	return o.includeNS != nil && o.includeNS[""] == nil
 }
 
-func (o *OplogRestore) isSelectiveCatalogOp(oe *Record) bool {
-	if !o.isSelective() || !o.nodeInfo.IsConfigSrv() {
-		return false
-	}
-
-	switch oe.Namespace {
-	case defs.ConfigDatabasesNS:
-		return true
-	case defs.ConfigCollectionsNS, defs.ConfigChunksNS:
-		return o.catalogState != nil
-	default:
-		return false
-	}
-}
-
-func (o *OplogRestore) isSelectiveCatalogWrite(op *Record) bool {
-	isWrite := op.Operation == "i" || op.Operation == "u" || op.Operation == "d"
-	isCollectionCatalog := op.Namespace == defs.ConfigCollectionsNS || op.Namespace == defs.ConfigChunksNS
-	return isWrite && isCollectionCatalog && o.isSelectiveCatalogOp(op)
-}
-
-func (o *OplogRestore) isSelectiveConfigChunkOp(oe *Record) bool {
-	return o.isSelectiveCatalogOp(oe) && oe.Namespace == defs.ConfigChunksNS
-}
-
-// isCatalogUUIDWrite identifies selective config.collections writes that may carry a collection UUID.
-func (o *OplogRestore) isCatalogUUIDWrite(oe *Record) bool {
-	return o.isSelectiveCatalogOp(oe) && oe.Namespace == defs.ConfigCollectionsNS &&
-		(oe.Operation == "i" || oe.Operation == "u")
-}
-
 // isSelectiveUserOrRoleOp returns true if selective replay is enabled, user/roles should be restored,
 // and user/role operation relates to one of the included namespaces
 func (o *OplogRestore) isSelectiveUserOrRoleOp(oe *Record) bool {
@@ -593,7 +562,7 @@ func (o *OplogRestore) isOpSelected(oe *Record) (bool, error) {
 		return true, nil
 	}
 
-	if o.isSelectiveCatalogOp(oe) {
+	if o.isSelectiveConfigDatabaseOp(oe) || o.isSelectiveCollectionRoutingOp(oe) {
 		return o.isCatalogOpSelected(oe)
 	}
 
@@ -620,19 +589,6 @@ func (o *OplogRestore) isOpSelected(oe *Record) (bool, error) {
 	}
 
 	return false, nil
-}
-
-func (o *OplogRestore) isCatalogOpSelected(op *Record) (bool, error) {
-	switch op.Namespace {
-	case defs.ConfigDatabasesNS:
-		return isConfigDatabasesOpSelected(op, o.includeNS), nil
-	case defs.ConfigCollectionsNS:
-		return isConfigCollectionsOpSelected(op, o.includeNS)
-	case defs.ConfigChunksNS:
-		return isConfigChunksOpSelected(op, o.catalogState, o.mdb)
-	default:
-		return false, nil
-	}
 }
 
 // isOpForCloning returns whether op needs to be processed or not in case of cloning NS.
@@ -735,7 +691,7 @@ func (o *OplogRestore) handleOp(oe db.Oplog) error {
 	}
 
 	// Select standalone catalog writes in handleNonTxnOp to avoid looking up chunk UUIDs twice.
-	if o.isSelectiveCatalogWrite(&oe) {
+	if o.isSelectiveCollectionRoutingOp(&oe) && oe.Operation != "c" {
 		err := o.handleNonTxnOp(oe)
 		if err != nil {
 			return errors.Wrap(err, "applying an entry")
@@ -1117,6 +1073,7 @@ func (o *OplogRestore) handleNonTxnOp(op db.Oplog) error {
 		return nil
 	}
 
+	// Buffer chunk inserts before selection: their config.collections row may arrive later.
 	if o.isSelectiveConfigChunkOp(&op) {
 		buffered, err := o.catalogState.bufferPendingChunk(&op)
 		if err != nil {
@@ -1132,11 +1089,7 @@ func (o *OplogRestore) handleNonTxnOp(op db.Oplog) error {
 		return err
 	}
 
-	var catalogUUID []byte
-	if o.isCatalogUUIDWrite(&op) {
-		catalogUUID = configCollectionUUID(op.Object)
-	}
-
+	catalogUUID := o.configCollectionWriteUUID(&op)
 	if !selected {
 		if catalogUUID != nil {
 			o.catalogState.excludeUUID(catalogUUID)
