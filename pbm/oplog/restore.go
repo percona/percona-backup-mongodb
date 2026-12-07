@@ -404,25 +404,25 @@ func isConfigSettingAllowed(oe *Record) bool {
 	return true // allow setting from config.settings
 }
 
-// isSessionRoutingOpExcluded checks if we need to exclude document from
+// isRoutingDocExcluded checks if we need to exclude document from
 // CSRS routing tables (collections and chunks).
 // It excludes config.system.sessions related documents with specified
 // UUID (sessUUID).
 // In case whaen sessUUID is not specified, function can set sessUUID
 // based on oplog entry (op:"i") for config.system.sessions doc.
-func isSessionRoutingOpExcluded(oe *Record, sessUUID *string) bool {
-	if !isConfigCollectionsOpAllowed(oe, sessUUID) {
+func isRoutingDocExcluded(oe *Record, sessUUID *string) bool {
+	if !isConfigCollectionsDocAllowed(oe, sessUUID) {
 		return true
 	}
 
-	if !isConfigChunksOpAllowed(oe, *sessUUID) {
+	if !isConfigChunksDocAllowed(oe, *sessUUID) {
 		return true
 	}
 
 	return false
 }
 
-// isConfigCollectionsOpAllowed returns true if config.collections entry has
+// isConfigCollectionsDocAllowed returns true if config.collections entry has
 // allowed document.
 // Disallowed document has:
 //   - namespace config.system.sessions,
@@ -431,7 +431,7 @@ func isSessionRoutingOpExcluded(oe *Record, sessUUID *string) bool {
 //     from the oplog entry, and in that case sessUUID will contain updated value.
 //
 // For disallowed document false will be returned.
-func isConfigCollectionsOpAllowed(oe *Record, sessUUID *string) bool {
+func isConfigCollectionsDocAllowed(oe *Record, sessUUID *string) bool {
 	coll, ok := strings.CutPrefix(oe.Namespace, "config.")
 	if !ok {
 		return true // no config db, just skip it
@@ -478,11 +478,11 @@ func isConfigCollectionsOpAllowed(oe *Record, sessUUID *string) bool {
 	return true
 }
 
-// isConfigChunksOpAllowed returns true if config.chunks entry has
+// isConfigChunksDocAllowed returns true if config.chunks entry has
 // allowed document. Disallowed document has UUID of disallowed namespace
 // specified with sessUUID parameter.
 // For all other documents false will be returned.
-func isConfigChunksOpAllowed(oe *Record, sessUUID string) bool {
+func isConfigChunksDocAllowed(oe *Record, sessUUID string) bool {
 	if len(sessUUID) == 0 {
 		// uuid for config.system.sessions is not set, so just allow the entry
 		return true
@@ -759,7 +759,7 @@ func (o *OplogRestore) handleOp(oe db.Oplog) error {
 			return o.catalogState.resolveUUID(collectionUUID, false, o.handleNonTxnOp)
 		}
 	}
-	if !selected || !o.isOpForCloning(&oe) || isSessionRoutingOpExcluded(&oe, &o.sessUUID) {
+	if !selected || !o.isOpForCloning(&oe) || isRoutingDocExcluded(&oe, &o.sessUUID) {
 		return nil
 	}
 
@@ -1149,7 +1149,7 @@ func (o *OplogRestore) handleNonTxnOp(op db.Oplog) error {
 			return o.catalogState.resolveUUID(collectionUUID, false, o.handleNonTxnOp)
 		}
 	}
-	if !selected || !o.isOpForCloning(&op) || isSessionRoutingOpExcluded(&op, &o.sessUUID) {
+	if !selected || !o.isOpForCloning(&op) || isRoutingDocExcluded(&op, &o.sessUUID) {
 		return nil
 	}
 

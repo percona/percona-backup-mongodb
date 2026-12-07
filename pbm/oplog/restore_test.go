@@ -337,7 +337,7 @@ func TestIsOpAllowed(t *testing.T) {
 	}
 }
 
-func TestIsConfigCollectionsOpAllowed(t *testing.T) {
+func TestIsConfigCollectionsDocAllowed(t *testing.T) {
 	tUUID := "06f587d338174590ad1cadd65bf9ee4f"
 	tUUID2 := "06f587d338174590ad1cadd65bf9ee4a"
 	testCases := []struct {
@@ -401,10 +401,10 @@ func TestIsConfigCollectionsOpAllowed(t *testing.T) {
 	for _, tC := range testCases {
 		t.Run(tC.desc, func(t *testing.T) {
 			sessUUID := tC.sessUUID
-			res := isConfigCollectionsOpAllowed(tC.entry, &sessUUID)
+			res := isConfigCollectionsDocAllowed(tC.entry, &sessUUID)
 
 			if res != tC.opAllowed {
-				t.Errorf("%s: for entry: %+v isConfigCollectionsOpAllowed is: %t, but it should be opposite",
+				t.Errorf("%s: for entry: %+v isConfigCollectionsDocAllowed is: %t, but it should be opposite",
 					tC.desc, tC.entry, res)
 			}
 
@@ -416,7 +416,7 @@ func TestIsConfigCollectionsOpAllowed(t *testing.T) {
 	}
 }
 
-func TestIsConfigChunksOpAllowed(t *testing.T) {
+func TestIsConfigChunksDocAllowed(t *testing.T) {
 	testCases := []struct {
 		desc      string
 		entry     *db.Oplog
@@ -456,16 +456,16 @@ func TestIsConfigChunksOpAllowed(t *testing.T) {
 
 	for _, tC := range testCases {
 		t.Run(tC.desc, func(t *testing.T) {
-			res := isConfigChunksOpAllowed(tC.entry, tC.uuid)
+			res := isConfigChunksDocAllowed(tC.entry, tC.uuid)
 			if res != tC.opAllowed {
-				t.Errorf("%s: for entry: %+v isConfigChunksOpAllowed is: %t, but it should be opposite",
+				t.Errorf("%s: for entry: %+v isConfigChunksDocAllowed is: %t, but it should be opposite",
 					tC.desc, tC.entry, res)
 			}
 		})
 	}
 }
 
-func TestIsSessionRoutingOpExcluded(t *testing.T) {
+func TestIsRoutingDocExcluded(t *testing.T) {
 	tUUID := "06f587d338174590ad1cadd65bf9ee4f"
 	tUUID2 := "06f587d338174590ad1cadd65bf9ee4a"
 	testCases := []struct {
@@ -529,10 +529,10 @@ func TestIsSessionRoutingOpExcluded(t *testing.T) {
 	for _, tC := range testCases {
 		t.Run(tC.desc, func(t *testing.T) {
 			sessUUID := tC.sessUUID
-			res := isSessionRoutingOpExcluded(tC.entry, &sessUUID)
+			res := isRoutingDocExcluded(tC.entry, &sessUUID)
 
 			if res != tC.excluded {
-				t.Errorf("%s: isSessionRoutingOpExcluded for entry: %+v  is: %t, but it should be opposite",
+				t.Errorf("%s: isRoutingDocExcluded for entry: %+v  is: %t, but it should be opposite",
 					tC.desc, tC.entry, res)
 			}
 
