@@ -63,9 +63,10 @@ func TestConfigCollectionsOpSelectedRequiresNamespaceID(t *testing.T) {
 
 func TestConfigChunksOpSelectedRequiresChunkID(t *testing.T) {
 	mdb := &routingTestMDB{}
+	state := &selectiveCatalogState{}
 
 	missingID := Record{Operation: "d", Namespace: defs.ConfigChunksNS}
-	_, err := isConfigChunksOpSelected(&missingID, nil, mdb)
+	_, err := state.isConfigChunksOpSelected(&missingID, mdb)
 	require.ErrorContains(t, err, "invalid or missing chunk _id")
 
 	wrongIDType := Record{
@@ -73,7 +74,7 @@ func TestConfigChunksOpSelectedRequiresChunkID(t *testing.T) {
 		Namespace: defs.ConfigChunksNS,
 		Query:     bson.D{{"_id", "not-an-object-id"}},
 	}
-	_, err = isConfigChunksOpSelected(&wrongIDType, nil, mdb)
+	_, err = state.isConfigChunksOpSelected(&wrongIDType, mdb)
 	require.ErrorContains(t, err, "invalid or missing chunk _id")
 	require.Empty(t, mdb.lookups)
 }
@@ -183,7 +184,7 @@ func TestSelectiveRoutingReplayPendingChunksAcrossSlices(t *testing.T) {
 		}
 	}
 	require.NoError(t, applyRoutingOplog(t, replay, second, deleteChunk(3, second), deleteChunk(4, first)))
-	require.Empty(t, replay.pendingChunks.byUUID, "removing the last chunk releases its queue")
+	require.Empty(t, replay.catalogState.pendingChunks.byUUID, "removing the last chunk releases its queue")
 
 	retryFirst := configChunkInsert(5, selected)
 	retrySecond := configChunkInsert(6, selected)
@@ -194,12 +195,12 @@ func TestSelectiveRoutingReplayPendingChunksAcrossSlices(t *testing.T) {
 	require.NoError(t, applyRoutingOplog(t, replay,
 		configCollectionInsert(9, defs.ConfigSystemSessionsNS, sessions), configChunkInsert(10, sessions)))
 	require.Empty(t, mdb.appliedOps)
-	require.Len(t, replay.pendingChunks.byID, 3, "no session chunks are pending once the owner is known")
+	require.Len(t, replay.catalogState.pendingChunks.byID, 3, "no session chunks are pending once the owner is known")
 
 	mapping := configCollectionInsert(11, "test.selected", selected)
 	require.NoError(t, applyRoutingOplog(t, replay, mapping))
 	require.Equal(t, []Record{mapping, retryFirst, retrySecond}, mdb.appliedOps)
-	require.Len(t, replay.pendingChunks.byID, 1, "only the chunk with no mapping is still pending")
+	require.Len(t, replay.catalogState.pendingChunks.byID, 1, "only the chunk with no mapping is still pending")
 }
 
 func TestSelectiveRoutingReplayPendingChunksInTransaction(t *testing.T) {
@@ -230,7 +231,7 @@ func TestSelectiveRoutingReplayPendingChunksInTransaction(t *testing.T) {
 	chunk := configChunkInsert(3, uuid)
 	applyTxnEntry(3, 2, bson.D{{"applyOps", []Record{chunk, mapping}}})
 	require.Equal(t, []Record{mapping, chunk}, mdb.appliedOps)
-	require.Empty(t, replay.pendingChunks.byID)
+	require.Empty(t, replay.catalogState.pendingChunks.byID)
 }
 
 func newPendingChunkReplayTest(mdb mDBCl) *OplogRestore {

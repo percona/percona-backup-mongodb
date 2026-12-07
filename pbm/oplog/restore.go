@@ -163,8 +163,7 @@ type OplogRestore struct {
 	excludeNS         *ns.Matcher
 	includeNS         map[string]map[string]bool
 	noUUIDns          *ns.Matcher
-	routingUUIDs      RoutingUUIDSelection
-	pendingChunks     chunkBuffer
+	catalogState      *selectiveCatalogState
 
 	// dist txn prepare entities yet to be committed
 	txnData map[string]Txn
@@ -322,7 +321,11 @@ func (o *OplogRestore) SetIncludeNS(nss []string) {
 }
 
 func (o *OplogRestore) SetRoutingUUIDs(uuids RoutingUUIDSelection) {
-	o.routingUUIDs = uuids
+	if uuids == nil {
+		o.catalogState = nil
+		return
+	}
+	o.catalogState = &selectiveCatalogState{routingUUIDs: uuids}
 }
 
 // SetCloneNS sets all needed data for cloning namespace:
@@ -527,7 +530,7 @@ func (o *OplogRestore) isSelectiveRoutingOp(oe *Record) bool {
 	case defs.ConfigDatabasesNS:
 		return true
 	case defs.ConfigCollectionsNS, defs.ConfigChunksNS:
-		return o.routingUUIDs != nil
+		return o.catalogState != nil
 	default:
 		return false
 	}
@@ -627,7 +630,7 @@ func (o *OplogRestore) isRoutingOpSelected(op *Record) (bool, error) {
 	case defs.ConfigCollectionsNS:
 		return isConfigCollectionsOpSelected(op, o.includeNS)
 	case defs.ConfigChunksNS:
-		return isConfigChunksOpSelected(op, o.routingUUIDs, o.mdb)
+		return o.catalogState.isConfigChunksOpSelected(op, o.mdb)
 	default:
 		return false, nil
 	}
@@ -733,7 +736,7 @@ func (o *OplogRestore) handleOp(oe db.Oplog) error {
 	}
 
 	if o.isSelectiveChunkRoutingOp(&oe) {
-		buffered, err := o.bufferPendingChunk(&oe)
+		buffered, err := o.catalogState.bufferPendingChunk(&oe)
 		if err != nil {
 			return err
 		}
@@ -750,7 +753,7 @@ func (o *OplogRestore) handleOp(oe db.Oplog) error {
 	if o.isSelectiveRoutingUUIDSource(&oe) && !selected {
 		routingUUID := configCollectionUUID(oe.Object)
 		if routingUUID != nil {
-			return o.resolveRoutingUUID(routingUUID, false)
+			return o.catalogState.resolveRoutingUUID(routingUUID, false, o.handleNonTxnOp)
 		}
 	}
 	if !selected || !o.isOpForCloning(&oe) || isSessionRoutingOpExcluded(&oe, &o.sessUUID) {
@@ -1123,7 +1126,7 @@ func (o *OplogRestore) handleNonTxnOp(op db.Oplog) error {
 	}
 
 	if o.isSelectiveChunkRoutingOp(&op) {
-		buffered, err := o.bufferPendingChunk(&op)
+		buffered, err := o.catalogState.bufferPendingChunk(&op)
 		if err != nil {
 			return err
 		}
@@ -1140,7 +1143,7 @@ func (o *OplogRestore) handleNonTxnOp(op db.Oplog) error {
 	if o.isSelectiveRoutingUUIDSource(&op) && !selected {
 		routingUUID := configCollectionUUID(op.Object)
 		if routingUUID != nil {
-			return o.resolveRoutingUUID(routingUUID, false)
+			return o.catalogState.resolveRoutingUUID(routingUUID, false, o.handleNonTxnOp)
 		}
 	}
 	if !selected || !o.isOpForCloning(&op) || isSessionRoutingOpExcluded(&op, &o.sessUUID) {
@@ -1356,7 +1359,7 @@ func (o *OplogRestore) handleNonTxnOp(op db.Oplog) error {
 	if o.isSelectiveRoutingUUIDSource(&op) {
 		routingUUID := configCollectionUUID(op.Object)
 		if routingUUID != nil {
-			return o.resolveRoutingUUID(routingUUID, true)
+			return o.catalogState.resolveRoutingUUID(routingUUID, true, o.handleNonTxnOp)
 		}
 	}
 

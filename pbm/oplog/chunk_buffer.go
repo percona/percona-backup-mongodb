@@ -103,7 +103,7 @@ func (p *chunkBuffer) removeQueue(uuid []byte) *list.List {
 // It returns true, nil for a buffered insert (including a duplicate) or a delete that removes a pending insert.
 // It returns false, nil if the entry should continue through normal replay, and false with an error
 // if an insert needs buffering but has no valid chunk ID.
-func (o *OplogRestore) bufferPendingChunk(op *Record) (bool, error) {
+func (s *selectiveCatalogState) bufferPendingChunk(op *Record) (bool, error) {
 	switch op.Operation {
 	case "i":
 		value, _ := bsonutil.FindValueByKey("uuid", &op.Object)
@@ -111,7 +111,7 @@ func (o *OplogRestore) bufferPendingChunk(op *Record) (bool, error) {
 		if !ok || uuid.Subtype != bson.TypeBinaryUUID || len(uuid.Data) != 16 {
 			return false, nil
 		}
-		if _, known := o.routingUUIDs.Lookup(uuid.Data); known {
+		if _, known := s.routingUUIDs.Lookup(uuid.Data); known {
 			return false, nil
 		}
 
@@ -120,7 +120,7 @@ func (o *OplogRestore) bufferPendingChunk(op *Record) (bool, error) {
 		if !ok {
 			return false, errors.New("invalid or missing chunk _id in config.chunks insert")
 		}
-		o.pendingChunks.add(uuid.Data, id, *op)
+		s.pendingChunks.add(uuid.Data, id, *op)
 		return true, nil
 	case "d":
 		value, _ := bsonutil.FindValueByKey("_id", &op.Object)
@@ -128,7 +128,7 @@ func (o *OplogRestore) bufferPendingChunk(op *Record) (bool, error) {
 		if !ok {
 			return false, nil
 		}
-		return o.pendingChunks.remove(id), nil
+		return s.pendingChunks.remove(id), nil
 	default:
 		return false, nil
 	}

@@ -25,6 +25,12 @@ func (s RoutingUUIDSelection) Lookup(uuid []byte) (bool, bool) {
 	return selected, known
 }
 
+// selectiveCatalogState tracks collection UUID decisions and buffers chunks for unknown owners.
+type selectiveCatalogState struct {
+	routingUUIDs  RoutingUUIDSelection
+	pendingChunks chunkBuffer
+}
+
 func isConfigDatabasesOpSelected(op *Record, includeNS map[string]map[string]bool) bool {
 	// create/drop database and movePrimary ops contain o2._id with the database name
 	value, _ := bsonutil.FindValueByKey("_id", &op.Query)
@@ -69,17 +75,17 @@ func configCollectionUUID(doc bson.D) []byte {
 
 // resolveRoutingUUID records the selection decision and discards or applies pending chunks.
 // For a selected collection, call it only after the catalog write succeeds.
-func (o *OplogRestore) resolveRoutingUUID(uuid []byte, selected bool) error {
-	o.routingUUIDs.Set(uuid, selected)
+func (s *selectiveCatalogState) resolveRoutingUUID(uuid []byte, selected bool, applyOp func(Record) error) error {
+	s.routingUUIDs.Set(uuid, selected)
 	if !selected {
-		o.pendingChunks.discard(uuid)
+		s.pendingChunks.discard(uuid)
 		return nil
 	}
 
-	return o.pendingChunks.apply(uuid, o.handleNonTxnOp)
+	return s.pendingChunks.apply(uuid, applyOp)
 }
 
-func isConfigChunksOpSelected(op *Record, routingUUIDs RoutingUUIDSelection, mdb mDBCl) (bool, error) {
+func (s *selectiveCatalogState) isConfigChunksOpSelected(op *Record, mdb mDBCl) (bool, error) {
 	// Inserts and replacement updates carry the collection UUID.
 	if op.Operation == "i" || op.Operation == "u" {
 		if value, err := bsonutil.FindValueByKey("uuid", &op.Object); err == nil {
@@ -87,7 +93,7 @@ func isConfigChunksOpSelected(op *Record, routingUUIDs RoutingUUIDSelection, mdb
 			if !ok || uuid.Subtype != bson.TypeBinaryUUID {
 				return false, nil
 			}
-			selected, _ := routingUUIDs.Lookup(uuid.Data)
+			selected, _ := s.routingUUIDs.Lookup(uuid.Data)
 			return selected, nil
 		}
 	}
@@ -116,6 +122,6 @@ func isConfigChunksOpSelected(op *Record, routingUUIDs RoutingUUIDSelection, mdb
 	if uuid.Subtype != bson.TypeBinaryUUID {
 		return false, nil
 	}
-	selected, _ := routingUUIDs.Lookup(uuid.Data)
+	selected, _ := s.routingUUIDs.Lookup(uuid.Data)
 	return selected, nil
 }
