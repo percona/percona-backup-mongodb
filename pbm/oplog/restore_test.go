@@ -674,22 +674,6 @@ func TestApplyMissingBucketUpdate(t *testing.T) {
 	require.Equal(t, int32(26), cmdErr.Code) // NamespaceNotFound
 }
 
-func TestSelectiveReplaySelectsTransactionDecisions(t *testing.T) {
-	replay := newOplogRestoreTest(newMDBTestClient())
-	replay.SetIncludeNS([]string{"sales.orders"})
-
-	for _, cmd := range []string{"commitTransaction", "abortTransaction"} {
-		op := Record{
-			Operation: "c",
-			Namespace: "admin.$cmd",
-			Object:    bson.D{{cmd, 1}},
-		}
-		selected, err := replay.isOpSelected(&op)
-		require.NoError(t, err)
-		require.True(t, selected, "%s in admin.$cmd", cmd)
-	}
-}
-
 func TestApply(t *testing.T) {
 	t.Run("collection restore", func(t *testing.T) {
 		testCases := []struct {

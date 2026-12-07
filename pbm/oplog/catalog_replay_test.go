@@ -152,8 +152,13 @@ func TestSelectiveCatalogReplayPendingChunksInTransaction(t *testing.T) {
 
 	abortedWrites := []Record{configChunkInsert(1, uuid), configCollectionInsert(1, "test.selected", uuid)}
 	applyTxnEntry(1, 1, bson.D{{"applyOps", abortedWrites}, {"prepare", true}})
+	uncommitted, _ := replay.TxnLeftovers()
+	require.Len(t, uncommitted, 1, "prepare must buffer the transaction")
 	require.Empty(t, replay.catalogState.filter, "prepare must not publish the transaction's UUIDs")
+
 	applyTxnEntry(2, 1, bson.D{{"abortTransaction", 1}})
+	uncommitted, _ = replay.TxnLeftovers()
+	require.Empty(t, uncommitted, "abort must discard the prepared transaction")
 	require.Empty(t, replay.catalogState.filter, "abort must not publish the transaction's UUIDs")
 
 	chunk := configChunkInsert(3, uuid)
