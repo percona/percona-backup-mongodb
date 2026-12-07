@@ -71,15 +71,16 @@ func (s *selectiveCatalogState) isUUIDSelected(uuid []byte) bool {
 	return selected
 }
 
-// resolveUUID records the selection decision and discards or applies pending chunks.
-// For a selected collection, call it only after the catalog write succeeds.
-func (s *selectiveCatalogState) resolveUUID(uuid []byte, selected bool, applyOp func(Record) error) error {
-	s.filter.set(uuid, selected)
-	if !selected {
-		s.pendingChunks.discard(uuid)
-		return nil
-	}
+// excludeUUID records an excluded collection and discards its pending chunks.
+func (s *selectiveCatalogState) excludeUUID(uuid []byte) {
+	s.filter.set(uuid, false)
+	s.pendingChunks.discard(uuid)
+}
 
+// selectUUID records a selected collection and applies its pending chunks.
+// Call it only after the catalog write succeeds.
+func (s *selectiveCatalogState) selectUUID(uuid []byte, applyOp func(Record) error) error {
+	s.filter.set(uuid, true)
 	return s.pendingChunks.apply(uuid, applyOp)
 }
 

@@ -528,6 +528,12 @@ func (o *OplogRestore) isSelectiveCatalogOp(oe *Record) bool {
 	}
 }
 
+func (o *OplogRestore) isSelectiveCatalogWrite(op *Record) bool {
+	isWrite := op.Operation == "i" || op.Operation == "u" || op.Operation == "d"
+	isCollectionCatalog := op.Namespace == defs.ConfigCollectionsNS || op.Namespace == defs.ConfigChunksNS
+	return isWrite && isCollectionCatalog && o.isSelectiveCatalogOp(op)
+}
+
 func (o *OplogRestore) isSelectiveConfigChunkOp(oe *Record) bool {
 	return o.isSelectiveCatalogOp(oe) && oe.Namespace == defs.ConfigChunksNS
 }
@@ -728,14 +734,13 @@ func (o *OplogRestore) handleOp(oe db.Oplog) error {
 		return nil
 	}
 
-	if o.isSelectiveConfigChunkOp(&oe) {
-		buffered, err := o.catalogState.bufferPendingChunk(&oe)
+	// Select standalone catalog writes in handleNonTxnOp to avoid looking up chunk UUIDs twice.
+	if o.isSelectiveCatalogWrite(&oe) {
+		err := o.handleNonTxnOp(oe)
 		if err != nil {
-			return err
+			return errors.Wrap(err, "applying an entry")
 		}
-		if buffered {
-			return nil
-		}
+		return nil
 	}
 
 	selected, err := o.isOpSelected(&oe)
@@ -743,12 +748,6 @@ func (o *OplogRestore) handleOp(oe db.Oplog) error {
 		return err
 	}
 
-	if o.isCatalogUUIDWrite(&oe) && !selected {
-		collectionUUID := configCollectionUUID(oe.Object)
-		if collectionUUID != nil {
-			return o.catalogState.resolveUUID(collectionUUID, false, o.handleNonTxnOp)
-		}
-	}
 	if !selected || !o.isOpForCloning(&oe) || isRoutingDocExcluded(&oe, &o.sessUUID) {
 		return nil
 	}
@@ -1133,13 +1132,19 @@ func (o *OplogRestore) handleNonTxnOp(op db.Oplog) error {
 		return err
 	}
 
-	if o.isCatalogUUIDWrite(&op) && !selected {
-		collectionUUID := configCollectionUUID(op.Object)
-		if collectionUUID != nil {
-			return o.catalogState.resolveUUID(collectionUUID, false, o.handleNonTxnOp)
-		}
+	var catalogUUID []byte
+	if o.isCatalogUUIDWrite(&op) {
+		catalogUUID = configCollectionUUID(op.Object)
 	}
-	if !selected || !o.isOpForCloning(&op) || isRoutingDocExcluded(&op, &o.sessUUID) {
+
+	if !selected {
+		if catalogUUID != nil {
+			o.catalogState.excludeUUID(catalogUUID)
+		}
+		return nil
+	}
+
+	if !o.isOpForCloning(&op) || isRoutingDocExcluded(&op, &o.sessUUID) {
 		return nil
 	}
 
@@ -1349,11 +1354,9 @@ func (o *OplogRestore) handleNonTxnOp(op db.Oplog) error {
 		o.indexCatalog.RenameCollection(renameFrom.DB, renameFrom.Collection, renameTo.DB, renameTo.Collection)
 	}
 
-	if o.isCatalogUUIDWrite(&op) {
-		collectionUUID := configCollectionUUID(op.Object)
-		if collectionUUID != nil {
-			return o.catalogState.resolveUUID(collectionUUID, true, o.handleNonTxnOp)
-		}
+	if catalogUUID != nil {
+		// The collection's catalog row is now in place. Replay its pending chunks.
+		return o.catalogState.selectUUID(catalogUUID, o.handleNonTxnOp)
 	}
 
 	return nil

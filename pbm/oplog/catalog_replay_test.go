@@ -217,6 +217,27 @@ func applyCatalogOplog(t *testing.T, replay *OplogRestore, entries ...Record) er
 	return err
 }
 
+func TestSelectiveCatalogReplayLooksUpStandaloneChunkOnce(t *testing.T) {
+	uuid := [16]byte{1}
+	chunkID := bson.NewObjectID()
+	mdb := &catalogTestMDB{
+		mdbTestClient: newMDBTestClient(),
+		chunks:        map[bson.ObjectID]bson.Binary{chunkID: {Subtype: bson.TypeBinaryUUID, Data: uuid[:]}},
+	}
+	replay := newCatalogReplayTest(mdb)
+	replay.ConfigureCatalogReplay([]CatalogCollection{{Namespace: "test.selected", UUID: uuid}})
+
+	op := Record{
+		Timestamp: bson.Timestamp{T: 1},
+		Operation: "d",
+		Namespace: defs.ConfigChunksNS,
+		Object:    bson.D{{"_id", chunkID}},
+	}
+	require.NoError(t, applyCatalogOplog(t, replay, op))
+	require.Equal(t, []bson.ObjectID{chunkID}, mdb.lookups)
+	require.Equal(t, []Record{op}, mdb.appliedOps)
+}
+
 func TestSelectiveCatalogReplaySplitMerge(t *testing.T) {
 	selected := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("selected00000000")}
 	unselected := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("excluded00000000")}
