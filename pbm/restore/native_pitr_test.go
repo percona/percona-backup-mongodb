@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -486,5 +487,43 @@ func TestNativeReplayApplied(t *testing.T) {
 				t.Fatalf("ops %d, want %d", ops, tc.wantOps)
 			}
 		})
+	}
+}
+
+func TestNativePITRMongodExited(t *testing.T) {
+	// pid of a process that has exited and been reaped
+	cmd := exec.Command("true")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	gone := cmd.Process.Pid
+
+	cases := []struct {
+		name string
+		lock string
+		want bool
+	}{
+		{"clean shutdown", "", true},
+		{"running", fmt.Sprintf("%d\n", os.Getpid()), false},
+		{"crashed", fmt.Sprintf("%d\n", gone), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dbpath := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dbpath, mongofslock), []byte(tc.lock), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := mongodExited(dbpath)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("exited %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	if _, err := mongodExited(t.TempDir()); err == nil {
+		t.Fatal("expected error for a missing lock file")
 	}
 }

@@ -61,13 +61,6 @@ const (
 	tryConnTimeout    = 5 * time.Minute
 	mongodPortTimeout = 5 * time.Minute
 
-	// 288 x 5m = 24h: mongod doesn't listen until startup oplog recovery
-	// completes, which for a long PITR window natively replayed in
-	// recoverStandaloneFromOplog can take hours. The log is still checked
-	// for E/F entries between tries, and the wait ends as soon as mongod
-	// exits, so a failed mongod is still caught in ~5m.
-	nativeTryConnCount = 288
-
 	internalMongodLog = "pbm.restore.log"
 
 	hbFrameSec          = 60 * 2
@@ -148,8 +141,6 @@ type PhysRestore struct {
 	nativePITRChunks []oplog.OplogChunk
 	// mongod supports allowDocumentsGreaterThanMaxUserSize (7.0.6+)
 	nativeBigDocs bool
-	// closed when the last mongod started by startMongo exits
-	mongodExited chan struct{}
 }
 
 func NewPhysical(
@@ -2464,30 +2455,6 @@ func (r *PhysRestore) getcommittedTxn(context.Context) (map[string]bson.Timestam
 // If a try is unsuccessful, it will check the mongo logs and retry if
 // there are no errors or fatals.
 func tryConn(port int, logpath string) (*mongo.Client, error) {
-	return tryConnWith(port, logpath, tryConnCount, nil, nil)
-}
-
-// tryConnNative is tryConn that waits up to nativeTryConnCount tries and also
-// fails as soon as the mongod process exits. With warnOnE, E log lines are
-// logged as warnings instead of failing.
-func (r *PhysRestore) tryConnNative(port int, logpath string, warnOnE bool) (*mongo.Client, error) {
-	if !r.nativePITR {
-		return tryConn(port, logpath)
-	}
-	var warn func(string, ...any)
-	if warnOnE {
-		warn = r.log.Warning
-	}
-	return tryConnWith(port, logpath, nativeTryConnCount, r.mongodExited, warn)
-}
-
-func tryConnWith(
-	port int,
-	logpath string,
-	tries int,
-	exited <-chan struct{},
-	warnE func(string, ...any),
-) (*mongo.Client, error) {
 	type mlog struct {
 		T struct {
 			Date string `json:"$date"`
@@ -2498,9 +2465,8 @@ func tryConnWith(
 
 	var cn *mongo.Client
 	var err error
-	var logOffset int64 // log already checked by previous tries
 	host := fmt.Sprintf("mongodb://localhost:%d", port)
-	for i := 0; i < tries; i++ {
+	for i := 0; i < tryConnCount; i++ {
 		cn, err = connect.MongoConnect(context.Background(), host,
 			connect.AppName("pbm-physical-restore"),
 			connect.Direct(true),
@@ -2516,43 +2482,23 @@ func tryConnWith(
 		if ferr != nil {
 			return nil, errors.Errorf("open logs: %v, connect err: %v", ferr, err)
 		}
-		if _, ferr = f.Seek(logOffset, io.SeekStart); ferr != nil {
-			f.Close()
-			return nil, errors.Errorf("seek logs: %v, connect err: %v", ferr, err)
-		}
+		defer f.Close()
 
 		dec := json.NewDecoder(f)
 		for {
 			var m mlog
-			// mongod is still writing the log, so the last line may be partial;
-			// it is re-read on the next try
-			if derr := dec.Decode(&m); errors.Is(derr, io.EOF) || errors.Is(derr, io.ErrUnexpectedEOF) {
+			if derr := dec.Decode(&m); errors.Is(derr, io.EOF) {
 				break
 			} else if derr != nil {
-				f.Close()
 				return nil, errors.Errorf("decode logs: %v, connect err: %v", derr, err)
 			}
-			if m.S == "E" && warnE != nil {
-				warnE("mongod logged an error while starting: %s / %s", m.Msg, m.T.Date)
-				continue
-			}
 			if m.S == "E" || m.S == "F" {
-				f.Close()
 				return nil, errors.Errorf("mongo failed with [%s] %s / %s, connect err: %v", m.S, m.Msg, m.T.Date, err)
 			}
 		}
-		logOffset += dec.InputOffset()
-		f.Close()
-
-		// checked after the log, so an F line explaining the exit is reported
-		select {
-		case <-exited:
-			return nil, errors.Errorf("mongod exited (see %s and the agent log), connect err: %v", logpath, err)
-		default:
-		}
 	}
 
-	return nil, errors.Errorf("failed to  connect after %d tries: %v", tries, err)
+	return nil, errors.Errorf("failed to  connect after %d tries: %v", tryConnCount, err)
 }
 
 func (r *PhysRestore) startMongo(opts ...string) error {
@@ -2574,12 +2520,8 @@ func (r *PhysRestore) startMongo(opts ...string) error {
 		return err
 	}
 
-	exited := make(chan struct{})
-	r.mongodExited = exited
-
 	// release process resources
 	go func() {
-		defer close(exited)
 		err := cmd.Wait()
 		if err != nil {
 			slog.Printf("mongod process: %v, %s", err, errBuf)

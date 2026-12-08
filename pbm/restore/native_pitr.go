@@ -15,17 +15,23 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path"
+	"strconv"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mongodb/mongo-tools/common/db"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 
 	"github.com/percona/percona-backup-mongodb/pbm/compress"
+	"github.com/percona/percona-backup-mongodb/pbm/connect"
 	"github.com/percona/percona-backup-mongodb/pbm/errors"
 	"github.com/percona/percona-backup-mongodb/pbm/oplog"
 	"github.com/percona/percona-backup-mongodb/pbm/storage"
@@ -39,6 +45,12 @@ const (
 	// internal BSON overhead (BSONObjMaxInternalSize)
 	nativePITRMaxEntrySize = db.MaxBSONSize + 16*1024
 	nativePITRProgressFreq = 30 * time.Second
+
+	// 288 x 5m = 24h: mongod doesn't listen until startup recovery has
+	// replayed the PITR window, which can take hours. The log is still
+	// checked for E/F entries between tries, and the wait ends as soon as
+	// mongod exits, so a failed mongod is still caught in ~5m.
+	nativeTryConnCount = 288
 )
 
 // replayNativePITR applies PITR from restoreTS up to nativePITRTS with
@@ -74,7 +86,7 @@ func (r *PhysRestore) replayNativePITR() error {
 	}
 
 	logpath := path.Join(r.dbpath, internalMongodLog)
-	c, err := r.tryConnNative(r.tmpPort, logpath, false)
+	c, err := tryConn(r.tmpPort, logpath)
 	if err != nil {
 		return errors.Wrap(err, "connect to mongo")
 	}
@@ -108,8 +120,7 @@ func (r *PhysRestore) replayNativePITR() error {
 		return errors.Wrap(err, "start mongo")
 	}
 
-	// a non-fatal E line during hours of replay must not fail the restore
-	c, err = r.tryConnNative(r.tmpPort, logpath, true)
+	c, err = r.tryConnNative(r.tmpPort, logpath)
 	if err != nil {
 		return errors.Wrap(err, "connect to mongo")
 	}
@@ -210,6 +221,104 @@ func nativeReplayApplied(logpath string, top bson.Timestamp) (int64, error) {
 
 	return 0, errors.Errorf("mongod didn't replay the oplog up to %v (no completed oplog application in %s)",
 		top, logpath)
+}
+
+// tryConnNative is tryConn for the mongod replaying the PITR window: it waits
+// up to nativeTryConnCount tries, logs E lines as warnings (a non-fatal error
+// during hours of replay must not fail the restore) and fails on F lines or
+// as soon as mongod exits.
+func (r *PhysRestore) tryConnNative(port int, logpath string) (*mongo.Client, error) {
+	type mlog struct {
+		T struct {
+			Date string `json:"$date"`
+		} `json:"t"`
+		S   string `json:"s"`
+		Msg string `json:"msg"`
+	}
+
+	var cn *mongo.Client
+	var err error
+	var logOffset int64 // log already checked by previous tries
+	host := fmt.Sprintf("mongodb://localhost:%d", port)
+	for i := 0; i < nativeTryConnCount; i++ {
+		cn, err = connect.MongoConnect(context.Background(), host,
+			connect.AppName("pbm-physical-restore"),
+			connect.Direct(true),
+			connect.WriteConcern(writeconcern.W1()),
+			connect.ConnectTimeout(time.Second*120),
+			connect.ServerSelectionTimeout(tryConnTimeout),
+		)
+		if err == nil {
+			return cn, nil
+		}
+
+		f, ferr := os.Open(logpath)
+		if ferr != nil {
+			return nil, errors.Errorf("open logs: %v, connect err: %v", ferr, err)
+		}
+		if _, ferr = f.Seek(logOffset, io.SeekStart); ferr != nil {
+			f.Close()
+			return nil, errors.Errorf("seek logs: %v, connect err: %v", ferr, err)
+		}
+
+		dec := json.NewDecoder(f)
+		for {
+			var m mlog
+			// mongod is still writing the log, so the last line may be partial;
+			// it is re-read on the next try
+			if derr := dec.Decode(&m); errors.Is(derr, io.EOF) || errors.Is(derr, io.ErrUnexpectedEOF) {
+				break
+			} else if derr != nil {
+				f.Close()
+				return nil, errors.Errorf("decode logs: %v, connect err: %v", derr, err)
+			}
+			if m.S == "E" {
+				r.log.Warning("mongod logged an error while starting: %s / %s", m.Msg, m.T.Date)
+				continue
+			}
+			if m.S == "F" {
+				f.Close()
+				return nil, errors.Errorf("mongo failed with [%s] %s / %s, connect err: %v", m.S, m.Msg, m.T.Date, err)
+			}
+		}
+		logOffset += dec.InputOffset()
+		f.Close()
+
+		// checked after the log, so an F line explaining the exit is reported
+		exited, eerr := mongodExited(r.dbpath)
+		if eerr != nil {
+			return nil, errors.Errorf("check mongod process: %v, connect err: %v", eerr, err)
+		}
+		if exited {
+			return nil, errors.Errorf("mongod exited (see %s and the agent log), connect err: %v", logpath, err)
+		}
+	}
+
+	return nil, errors.Errorf("failed to  connect after %d tries: %v", nativeTryConnCount, err)
+}
+
+// mongodExited reports whether the mongod running on dbpath has exited, by
+// its lock file: mongod writes its pid there on start and empties it on a
+// clean shutdown, while a crashed mongod leaves the pid of a gone process.
+func mongodExited(dbpath string) (bool, error) {
+	b, err := os.ReadFile(path.Join(dbpath, mongofslock))
+	if err != nil {
+		return false, errors.Wrap(err, "read lock file")
+	}
+	pidStr := strings.TrimSpace(string(b))
+	if pidStr == "" {
+		return true, nil
+	}
+	pid, err := strconv.Atoi(pidStr)
+	if err != nil {
+		return false, errors.Wrapf(err, "parse pid %q in lock file", pidStr)
+	}
+	err = syscall.Kill(pid, 0)
+	if errors.Is(err, syscall.ESRCH) {
+		return true, nil
+	}
+
+	return false, nil
 }
 
 // nativePITRPreflight runs while the cluster is still up: it gets the PITR
