@@ -1275,7 +1275,7 @@ func (r *PhysRestore) Snapshot(
 		}
 		r.restoreTS = r.bcp.LastWriteTS
 	}
-	if cmd.ExtTS.T > 0 && !cmd.NativePITR {
+	if cmd.ExtTS.T > 0 {
 		r.restoreTS = cmd.ExtTS
 	}
 	if cmd.External {
@@ -1284,10 +1284,12 @@ func (r *PhysRestore) Snapshot(
 		meta.Type = r.bcp.Type
 	}
 
-	if cmd.NativePITR {
+	if !cmd.NativePITR.IsZero() {
 		switch {
-		case !cmd.External || cmd.ExtTS.IsZero():
-			return errors.New("native pitr requires an external restore with --ts")
+		case !cmd.External:
+			return errors.New("native pitr requires an external restore")
+		case !cmd.ExtTS.IsZero():
+			return errors.New("native pitr can't be used with --ts")
 		case cmd.Exit:
 			return errors.New("native pitr can't be used with --exit")
 		case r.nodeInfo.IsSharded():
@@ -1296,7 +1298,7 @@ func (r *PhysRestore) Snapshot(
 		r.nativePITR = true
 		// the snapshot is restored to its own restore time, and PITR is
 		// applied from there up to this time
-		r.nativePITRTS = cmd.ExtTS
+		r.nativePITRTS = cmd.NativePITR
 		mv, err := version.GetMongoVersion(ctx, r.node)
 		if err != nil {
 			return errors.Wrap(err, "native pitr: get mongod version")

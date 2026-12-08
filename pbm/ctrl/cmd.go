@@ -175,9 +175,10 @@ type RestoreCmd struct {
 	ExtTS    bson.Timestamp  `bson:"extTS"`
 	Exit     bool            `bson:"exit"`
 
-	// NativePITR loads PITR chunks up to ExtTS into the restored oplog and
-	// replays them with mongod's startup recovery (external restore only).
-	NativePITR bool `bson:"nativePITR,omitempty"`
+	// NativePITR is the PITR time for native PITR: PITR chunks up to it are
+	// loaded into the restored oplog and replayed with mongod's startup
+	// recovery (external restore only).
+	NativePITR bson.Timestamp `bson:"nativePITR,omitempty"`
 }
 
 func (r RestoreCmd) String() string {
