@@ -496,6 +496,8 @@ build_tarball() {
     # Overwrite syft's auto-generated metadata.component (type=file, opaque
     # bom-ref) with a proper application identity including a PURL. Tarball is
     # OS-agnostic, so PURL type is "generic".
+    # Also link the root to the top-level components in dependencies[]:
+    # syft doesn't emit that entry and claircore (Red Hat scan) fails without it.
     SBOM_PURL="pkg:generic/percona-backup-mongodb@${VERSION}"
     jq --arg purl "${SBOM_PURL}" --arg ver "${VERSION}" '.metadata.component = {
         "bom-ref": $purl,
@@ -503,7 +505,11 @@ build_tarball() {
         "name": "percona-backup-mongodb",
         "version": $ver,
         "purl": $purl
-    }' "${SBOM_FILE}" > "${SBOM_FILE}.tmp" && mv "${SBOM_FILE}.tmp" "${SBOM_FILE}"
+    }
+    | ([.components[]?."bom-ref"]) as $all
+    | ([.dependencies[]?.dependsOn[]?] | unique) as $child
+    | .dependencies = ((.dependencies // []) + [{"ref": $purl, "dependsOn": ($all - $child)}])' \
+        "${SBOM_FILE}" > "${SBOM_FILE}.tmp" && mv "${SBOM_FILE}.tmp" "${SBOM_FILE}"
     COMPONENT_COUNT=$(jq '.components | length' "${SBOM_FILE}")
     if [ "$COMPONENT_COUNT" -lt 10 ]; then
         echo "ERROR: tarball SBOM has only ${COMPONENT_COUNT} components" >&2
