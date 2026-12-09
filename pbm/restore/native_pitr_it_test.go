@@ -132,8 +132,7 @@ func TestNativePITRIntegration(t *testing.T) {
 		tmpPort:       snapPort,
 		mongod:        "mongod",
 		restoreTS:     top,
-		nativePITR:    true,
-		nativePITRTS:  target,
+		nativePITR:    target,
 		nativeBigDocs: true,
 		// the preflight gets them from pbmPITRChunks while the cluster is up
 		nativePITRChunks: chunks,

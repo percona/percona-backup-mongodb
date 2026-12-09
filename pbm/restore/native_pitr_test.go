@@ -338,11 +338,10 @@ func TestNativePITRExtDumpRoundTrip(t *testing.T) {
 				nodeInfo:      &topo.NodeInfo{Me: node, SetName: rs},
 				restoreTS:     nts(100, 1),
 				syncPathNode:  fmt.Sprintf("%s/%s/rs.%s/node.%s", defs.PhysRestoresDir, name, rs, node),
-				nativePITR:    native,
 				nativeBigDocs: native,
 			}
 			if native {
-				r.nativePITRTS = nts(200, 2)
+				r.nativePITR = nts(200, 2)
 				r.nativePITRChunks = []oplog.OplogChunk{chunk("a", nts(100, 1), nts(150, 0)), chunk("b", nts(150, 0), nts(250, 0))}
 			}
 			if err := r.extDumpFromPhysRestore(&RestoreMeta{Name: name}); err != nil {
@@ -358,15 +357,14 @@ func TestNativePITRExtDumpRoundTrip(t *testing.T) {
 			}
 			defer got.closeStorages()
 
-			if got.nativePITR != native || got.nativeBigDocs != native {
-				t.Errorf("nativePITR %v, nativeBigDocs %v after restore-finish; want %v",
-					got.nativePITR, got.nativeBigDocs, native)
+			if got.nativeBigDocs != native {
+				t.Errorf("nativeBigDocs %v after restore-finish; want %v", got.nativeBigDocs, native)
 			}
 			if got.restoreTS != r.restoreTS {
 				t.Errorf("restoreTS %v, want %v", got.restoreTS, r.restoreTS)
 			}
-			if got.nativePITRTS != r.nativePITRTS {
-				t.Errorf("nativePITRTS %v, want %v", got.nativePITRTS, r.nativePITRTS)
+			if got.nativePITR != r.nativePITR {
+				t.Errorf("nativePITR %v, want %v", got.nativePITR, r.nativePITR)
 			}
 			if !slices.Equal(got.nativePITRChunks, r.nativePITRChunks) {
 				t.Errorf("nativePITRChunks %+v, want %+v", got.nativePITRChunks, r.nativePITRChunks)

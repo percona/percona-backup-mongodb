@@ -53,11 +53,11 @@ const (
 	nativeTryConnCount = 288
 )
 
-// replayNativePITR applies PITR from restoreTS up to nativePITRTS with
+// replayNativePITR applies PITR from restoreTS up to nativePITR with
 // mongod's native oplog applier. It runs instead of replayPITROnStandalone,
 // after recoverStandaloneFromOplog has left the node consistent at restoreTS
 // with an unstable checkpoint:
-//   - on a standalone mongod, the PITR entries in (restoreTS, nativePITRTS]
+//   - on a standalone mongod, the PITR entries in (restoreTS, nativePITR]
 //     are appended to the oplog and appliedThrough is set to restoreTS
 //   - mongod restarts with recoverFromOplogAsStandalone and
 //     startupRecoveryForRestore, so startup recovery applies the oplog from
@@ -66,9 +66,9 @@ const (
 // Without appliedThrough, recovery from an unstable checkpoint finds nothing to
 // apply and mongod starts as is, so the replay is confirmed in mongod's log.
 func (r *PhysRestore) replayNativePITR() error {
-	if r.nativePITRTS.Compare(r.restoreTS) <= 0 {
+	if r.nativePITR.Compare(r.restoreTS) <= 0 {
 		return errors.Errorf("native pitr: PITR time %v is not after the snapshot's restore time %v",
-			r.nativePITRTS, r.restoreTS)
+			r.nativePITR, r.restoreTS)
 	}
 
 	opts := []string{"--dbpath", r.dbpath,
@@ -104,7 +104,7 @@ func (r *PhysRestore) replayNativePITR() error {
 		return err
 	}
 	if top == r.restoreTS {
-		r.log.Info("native pitr: no oplog entries in (%v, %v], nothing to replay", r.restoreTS, r.nativePITRTS)
+		r.log.Info("native pitr: no oplog entries in (%v, %v], nothing to replay", r.restoreTS, r.nativePITR)
 		return nil
 	}
 
@@ -137,7 +137,7 @@ func (r *PhysRestore) replayNativePITR() error {
 	return r.shutdown(c)
 }
 
-// prepareNativePITR appends the PITR entries in (restoreTS, nativePITRTS] to
+// prepareNativePITR appends the PITR entries in (restoreTS, nativePITR] to
 // the oplog and points appliedThrough at restoreTS. It returns the oplog top
 // after the load.
 func (r *PhysRestore) prepareNativePITR(ctx context.Context, c *mongo.Client) (bson.Timestamp, error) {
@@ -154,7 +154,7 @@ func (r *PhysRestore) prepareNativePITR(ctx context.Context, c *mongo.Client) (b
 		return top, errors.Errorf("native pitr: oplog top %v has no term", top)
 	}
 
-	err = r.loadNativePITR(ctx, c, r.restoreTS, r.nativePITRTS)
+	err = r.loadNativePITR(ctx, c, r.restoreTS, r.nativePITR)
 	if err != nil {
 		return top, err
 	}
@@ -328,19 +328,19 @@ func mongodExited(dbpath string) (bool, error) {
 // is checked by the replay, once that time is known.
 func (r *PhysRestore) nativePITRPreflight(ctx context.Context) error {
 	rs := util.MakeReverseRSMapFunc(r.rsMap)(r.rsConf.ID)
-	chunks, err := oplog.PITRGetChunksSlice(ctx, r.leadConn, rs, bson.Timestamp{}, r.nativePITRTS)
+	chunks, err := oplog.PITRGetChunksSlice(ctx, r.leadConn, rs, bson.Timestamp{}, r.nativePITR)
 	if err != nil {
 		return errors.Wrap(err, "native pitr: get chunks index")
 	}
 
-	r.nativePITRChunks, err = nativePITRContiguous(chunks, r.nativePITRTS)
+	r.nativePITRChunks, err = nativePITRContiguous(chunks, r.nativePITR)
 	if err != nil {
 		return errors.Wrap(err, "native pitr")
 	}
 
 	r.log.Info("native pitr: %d chunk(s), contiguous coverage %v - %v; "+
 		"the snapshot's restore time must be within that range",
-		len(r.nativePITRChunks), r.nativePITRChunks[0].StartTS, r.nativePITRTS)
+		len(r.nativePITRChunks), r.nativePITRChunks[0].StartTS, r.nativePITR)
 	return nil
 }
 

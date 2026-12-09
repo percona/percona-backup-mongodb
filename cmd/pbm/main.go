@@ -913,6 +913,7 @@ func (app *pbmApp) buildRestoreCmd() *cobra.Command {
 			"mongod's native startup recovery during restore-finish, instead of 'pbm oplog-replay'. "+
 			"External restore of a non-sharded replica set only!",
 	)
+	_ = restoreCmd.Flags().MarkHidden("native-pitr")
 	restoreCmd.Flags().Bool(
 		"fallback-enabled", false, "Enables/disables fallback strategy when performing a physical restore.",
 	)

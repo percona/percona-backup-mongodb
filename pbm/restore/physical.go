@@ -133,11 +133,9 @@ type PhysRestore struct {
 
 	numParallelFiles int
 
-	// load the PITR window into the oplog for native replay (external restore)
-	nativePITR bool
 	// PITR time for native replay; the snapshot itself is restored to restoreTS
-	nativePITRTS bson.Timestamp
-	// PITR chunks reaching nativePITRTS, from the chunks metadata
+	nativePITR bson.Timestamp
+	// PITR chunks reaching nativePITR, from the chunks metadata
 	nativePITRChunks []oplog.OplogChunk
 	// mongod supports allowDocumentsGreaterThanMaxUserSize (7.0.6+)
 	nativeBigDocs bool
@@ -1295,10 +1293,9 @@ func (r *PhysRestore) Snapshot(
 		case r.nodeInfo.IsSharded():
 			return errors.New("native pitr is supported for non-sharded replica sets only")
 		}
-		r.nativePITR = true
 		// the snapshot is restored to its own restore time, and PITR is
 		// applied from there up to this time
-		r.nativePITRTS = cmd.NativePITR
+		r.nativePITR = cmd.NativePITR
 		mv, err := version.GetMongoVersion(ctx, r.node)
 		if err != nil {
 			return errors.Wrap(err, "native pitr: get mongod version")
@@ -1543,7 +1540,7 @@ func (r *PhysRestore) patchSysData(
 	}
 
 	switch {
-	case r.nativePITR:
+	case !r.nativePITR.IsZero():
 		l.Info("replaying PITR natively")
 		err = r.replayNativePITR()
 		if err != nil {
@@ -3269,8 +3266,7 @@ type extDump struct {
 	RestoreMeta *RestoreMeta
 	LogOrdinal  int
 
-	NativePITR       bool               `json:",omitempty"`
-	NativePITRTS     bson.Timestamp     `json:",omitzero"`
+	NativePITR       bson.Timestamp     `json:",omitzero"`
 	NativePITRChunks []oplog.OplogChunk `json:",omitempty"`
 	NativeBigDocs    bool               `json:",omitempty"`
 }
@@ -3307,7 +3303,6 @@ func (r *PhysRestore) extDumpFromPhysRestore(restoreMeta *RestoreMeta) error {
 		RestoreMeta:        restoreMeta,
 		LogOrdinal:         logOrdinal,
 		NativePITR:         r.nativePITR,
-		NativePITRTS:       r.nativePITRTS,
 		NativePITRChunks:   r.nativePITRChunks,
 		NativeBigDocs:      r.nativeBigDocs,
 	})
@@ -3481,7 +3476,6 @@ func physRestoreFromExtDump(
 		syncPathDataShards: extDump.SyncPathDataShards,
 		rsMap:              extDump.RSMap,
 		nativePITR:         extDump.NativePITR,
-		nativePITRTS:       extDump.NativePITRTS,
 		nativePITRChunks:   extDump.NativePITRChunks,
 		nativeBigDocs:      extDump.NativeBigDocs,
 	}
