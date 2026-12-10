@@ -3,6 +3,7 @@ package storage
 import (
 	"fmt"
 	"io"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -163,6 +164,50 @@ func (sm *SplitMergeMiddleware) FileStat(name string) (FileInfo, error) {
 	return res, nil
 }
 
+type listedFileStats struct {
+	Storage
+	sizes map[string]int64
+}
+
+func (s listedFileStats) FileStat(name string) (FileInfo, error) {
+	size, ok := s.sizes[path.Clean(name)]
+	if !ok {
+		return s.Storage.FileStat(name)
+	}
+
+	info := FileInfo{Name: name, Size: size}
+	if size == 0 {
+		return info, ErrEmpty
+	}
+
+	return info, nil
+}
+
+// ListWithFileStats returns a list and a short-lived view that reuses listed sizes
+// for file stats, including individual split parts, when the listing can supply them.
+func (sm *SplitMergeMiddleware) ListWithFileStats(prefix, suffix string) ([]FileInfo, Storage, error) {
+	objects, err := sm.s.List(prefix, "")
+	if err != nil {
+		return nil, nil, errors.Wrap(err, "list files for mw list op")
+	}
+
+	keyPrefix := path.Join(prefix)
+	if keyPrefix != "" {
+		keyPrefix += "/"
+	}
+
+	sizes := make(map[string]int64, len(objects))
+	for _, obj := range objects {
+		if !obj.NeedsStat {
+			sizes[keyPrefix+obj.Name] = obj.Size
+		}
+	}
+
+	view := *sm
+	view.s = listedFileStats{Storage: sm.s, sizes: sizes}
+	return mergeListedFiles(objects, suffix), &view, nil
+}
+
 // List returns a list of FileInfo for all files specified with prefix,
 // aggregating information for files split into pbm parts.
 // Result is sorted lexicographically by name.
@@ -179,6 +224,10 @@ func (sm *SplitMergeMiddleware) List(prefix, suffix string) ([]FileInfo, error) 
 		return nil, errors.Wrap(err, "list files for mw list op")
 	}
 
+	return mergeListedFiles(fi, suffix), nil
+}
+
+func mergeListedFiles(fi []FileInfo, suffix string) []FileInfo {
 	baseParts := map[string]int64{}
 	for _, f := range fi {
 		baseFile := GetBasePart(f.Name)
@@ -196,7 +245,7 @@ func (sm *SplitMergeMiddleware) List(prefix, suffix string) ([]FileInfo, error) 
 	}
 	slices.SortFunc(res, func(a, b FileInfo) int { return strings.Compare(a.Name, b.Name) })
 
-	return res, nil
+	return res
 }
 
 // Delete handles the deletion of a file, including all of its split parts.

@@ -221,7 +221,7 @@ func resyncOplogRange(
 		return errors.Wrapf(err, "clean up %s", defs.PITRChunksCollection)
 	}
 
-	chunkFiles, err := stg.List(defs.PITRfsPrefix, "")
+	chunkFiles, stg, err := listResyncFiles(stg, defs.PITRfsPrefix, "")
 	if err != nil {
 		return errors.Wrap(err, "get list of pitr chunks")
 	}
@@ -264,7 +264,7 @@ func resyncPhysicalRestores(
 		return errors.Wrap(err, "delete all documents")
 	}
 
-	restoreFiles, err := stg.List(defs.PhysRestoresDir, ".json")
+	restoreFiles, stg, err := listResyncFiles(stg, defs.PhysRestoresDir, ".json")
 	if err != nil {
 		return errors.Wrap(err, "get physical restores list from the storage")
 	}
@@ -276,9 +276,9 @@ func resyncPhysicalRestores(
 		return nil
 	}
 
-	restoreMeta, err := getAllRestoreMetaFromStorage(ctx, stg, includeRestores)
-	if err != nil {
-		return errors.Wrap(err, "get all restore meta from storage")
+	restoreMeta := readRestoreMetadata(ctx, stg, restoreFiles, includeRestores)
+	if len(restoreMeta) == 0 {
+		return nil
 	}
 
 	docs := make([]any, len(restoreMeta))
@@ -294,13 +294,22 @@ func resyncPhysicalRestores(
 	return nil
 }
 
+func listResyncFiles(stg storage.Storage, prefix, suffix string) ([]storage.FileInfo, storage.Storage, error) {
+	if split, ok := stg.(*storage.SplitMergeMiddleware); ok {
+		return split.ListWithFileStats(prefix, suffix)
+	}
+
+	files, err := stg.List(prefix, suffix)
+	return files, stg, err
+}
+
 func getAllBackupMetaFromStorage(
 	ctx context.Context,
 	stg storage.Storage,
 ) ([]*backup.BackupMeta, error) {
 	l := log.LogEventFromContext(ctx)
 
-	backupFiles, err := stg.List("", defs.MetadataFileSuffix)
+	backupFiles, stg, err := listResyncFiles(stg, "", defs.MetadataFileSuffix)
 	if err != nil {
 		return nil, errors.Wrap(err, "get a backups list from the storage")
 	}
@@ -326,23 +335,19 @@ func getAllBackupMetaFromStorage(
 	return backupMeta, nil
 }
 
-func getAllRestoreMetaFromStorage(
+func readRestoreMetadata(
 	ctx context.Context,
 	stg storage.Storage,
+	restoreFiles []storage.FileInfo,
 	includeRestores bool,
-) ([]*restore.RestoreMeta, error) {
+) []*restore.RestoreMeta {
 	l := log.LogEventFromContext(ctx)
 
-	restoreMeta, err := stg.List(defs.PhysRestoresDir, ".json")
-	if err != nil {
-		return nil, errors.Wrap(err, "get physical restores list from the storage")
-	}
-
-	targets := restoreMeta
-	if !includeRestores && len(restoreMeta) > 0 {
+	targets := restoreFiles
+	if !includeRestores && len(restoreFiles) > 0 {
 		l.Debug("only processing last restore")
-		latest := restoreMeta[0]
-		for _, f := range restoreMeta {
+		latest := restoreFiles[0]
+		for _, f := range restoreFiles {
 			if f.Name > latest.Name {
 				latest = f
 			}
@@ -364,5 +369,5 @@ func getAllRestoreMetaFromStorage(
 		rv = append(rv, meta)
 	}
 
-	return rv, nil
+	return rv
 }
