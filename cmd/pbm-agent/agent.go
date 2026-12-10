@@ -357,14 +357,14 @@ func updateAgentStat(
 	hb.StorageStatus = agent.storStatus(ctx, l, checkStore, hb)
 	logHbStatus("storage connection", hb.StorageStatus, l)
 
-	hb.Err = ""
+	var errors []string
 	hb.Hidden = false
 	hb.Passive = false
 
 	inf, err := topo.GetNodeInfo(ctx, agent.nodeConn)
 	if err != nil {
 		l.Error("get NodeInfo: %v", err)
-		hb.Err += fmt.Sprintf("get NodeInfo: %v", err)
+		errors = append(errors, fmt.Sprintf("get NodeInfo: %v", err))
 	} else {
 		hb.Hidden = inf.Hidden
 		hb.Passive = inf.Passive
@@ -377,7 +377,16 @@ func updateAgentStat(
 
 		hb.Heartbeat, err = topo.ClusterTimeFromNodeInfo(inf)
 		if err != nil {
-			hb.Err += fmt.Sprintf("get cluster time: %v", err)
+			errors = append(errors, fmt.Sprintf("get cluster time: %v", err))
+		}
+
+		nodeVersion, err := version.GetMongoVersion(ctx, agent.nodeConn)
+		if err != nil {
+			l.Error("get mongo version: %v", err)
+			errors = append(errors, fmt.Sprintf("get mongo version: %v", err))
+		} else {
+			hb.MongoVer = nodeVersion.VersionString
+			hb.PerconaVer = nodeVersion.PSMDBVersion
 		}
 	}
 
@@ -388,7 +397,7 @@ func updateAgentStat(
 		n, err := topo.GetNodeStatus(ctx, agent.nodeConn, agent.brief.Me)
 		if err != nil {
 			l.Error("get replSetGetStatus: %v", err)
-			hb.Err += fmt.Sprintf("get replSetGetStatus: %v", err)
+			errors = append(errors, fmt.Sprintf("get replSetGetStatus: %v", err))
 			hb.State = defs.NodeStateUnknown
 			hb.StateStr = "UNKNOWN"
 		} else {
@@ -398,11 +407,13 @@ func updateAgentStat(
 			rLag, err := topo.ReplicationLag(ctx, agent.nodeConn, agent.brief.Me)
 			if err != nil {
 				l.Error("get replication lag: %v", err)
-				hb.Err += fmt.Sprintf("get replication lag: %v", err)
+				errors = append(errors, fmt.Sprintf("get replication lag: %v", err))
 			}
 			hb.ReplicationLag = rLag
 		}
 	}
+
+	hb.Err = strings.Join(errors, "; ")
 }
 
 func (a *Agent) warnIfParallelAgentDetected(
