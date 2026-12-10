@@ -906,6 +906,14 @@ func (app *pbmApp) buildRestoreCmd() *cobra.Command {
 		&restoreOptions.exit, "exit", false,
 		"Agent will exit in copyReady phase allowing restart. External backups only!",
 	)
+	restoreCmd.Flags().StringVar(
+		&restoreOptions.nativePITR, "native-pitr", "",
+		"MongoDB cluster time to restore to with native PITR, in <T,I> format (e.g. 1682093090,9). "+
+			"Loads PITR oplog up to this time into the restored nodes' oplog and replays it with "+
+			"mongod's native startup recovery during restore-finish, instead of 'pbm oplog-replay'. "+
+			"External restore of a non-sharded replica set only!",
+	)
+	_ = restoreCmd.Flags().MarkHidden("native-pitr")
 	restoreCmd.Flags().Bool(
 		"fallback-enabled", false, "Enables/disables fallback strategy when performing a physical restore.",
 	)

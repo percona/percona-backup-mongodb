@@ -174,6 +174,11 @@ type RestoreCmd struct {
 	ExtConf  topo.ExternOpts `bson:"extConf"`
 	ExtTS    bson.Timestamp  `bson:"extTS"`
 	Exit     bool            `bson:"exit"`
+
+	// NativePITR is the PITR time for native PITR: PITR chunks up to it are
+	// loaded into the restored oplog and replayed with mongod's startup
+	// recovery (external restore only).
+	NativePITR bson.Timestamp `bson:"nativePITR,omitempty"`
 }
 
 func (r RestoreCmd) String() string {

@@ -132,6 +132,13 @@ type PhysRestore struct {
 	bufSize         int
 
 	numParallelFiles int
+
+	// PITR time for native replay; the snapshot itself is restored to restoreTS
+	nativePITR bson.Timestamp
+	// PITR chunks reaching nativePITR, from the chunks metadata
+	nativePITRChunks []oplog.OplogChunk
+	// mongod supports allowDocumentsGreaterThanMaxUserSize (7.0.6+)
+	nativeBigDocs bool
 }
 
 func NewPhysical(
@@ -1275,6 +1282,30 @@ func (r *PhysRestore) Snapshot(
 		meta.Type = r.bcp.Type
 	}
 
+	if !cmd.NativePITR.IsZero() {
+		switch {
+		case !cmd.External:
+			return errors.New("native pitr requires an external restore")
+		case !cmd.ExtTS.IsZero():
+			return errors.New("native pitr can't be used with --ts")
+		case cmd.Exit:
+			return errors.New("native pitr can't be used with --exit")
+		case r.nodeInfo.IsSharded():
+			return errors.New("native pitr is supported for non-sharded replica sets only")
+		}
+		// the snapshot is restored to its own restore time, and PITR is
+		// applied from there up to this time
+		r.nativePITR = cmd.NativePITR
+		mv, err := version.GetMongoVersion(ctx, r.node)
+		if err != nil {
+			return errors.Wrap(err, "native pitr: get mongod version")
+		}
+		r.nativeBigDocs = nativeBigDocsSupported(mv.Version)
+		if err = r.nativePITRPreflight(ctx); err != nil {
+			return err
+		}
+	}
+
 	var oplogRanges []oplogRange
 	if !pitr.IsZero() {
 		pitrStg, err := r.newStorage()
@@ -1508,7 +1539,14 @@ func (r *PhysRestore) patchSysData(
 		return errors.Wrap(err, "recover oplog as standalone")
 	}
 
-	if !pitr.IsZero() {
+	switch {
+	case !r.nativePITR.IsZero():
+		l.Info("replaying PITR natively")
+		err = r.replayNativePITR()
+		if err != nil {
+			return errors.Wrap(err, "replay pitr oplog natively")
+		}
+	case !pitr.IsZero():
 		l.Info("replaying PITR")
 		err = r.replayPITROnStandalone(r.bcp.LastWriteTS, pitr, oplogRanges, stats)
 		if err != nil {
@@ -3227,6 +3265,10 @@ type extDump struct {
 
 	RestoreMeta *RestoreMeta
 	LogOrdinal  int
+
+	NativePITR       bson.Timestamp     `json:",omitzero"`
+	NativePITRChunks []oplog.OplogChunk `json:",omitempty"`
+	NativeBigDocs    bool               `json:",omitempty"`
 }
 
 // extDumpFromPhysRestore creates external restore dump file on the storage.
@@ -3260,6 +3302,9 @@ func (r *PhysRestore) extDumpFromPhysRestore(restoreMeta *RestoreMeta) error {
 		RSMap:              r.rsMap,
 		RestoreMeta:        restoreMeta,
 		LogOrdinal:         logOrdinal,
+		NativePITR:         r.nativePITR,
+		NativePITRChunks:   r.nativePITRChunks,
+		NativeBigDocs:      r.nativeBigDocs,
 	})
 	if err != nil {
 		return errors.Wrap(err, "marshal external dump state")
@@ -3430,6 +3475,9 @@ func physRestoreFromExtDump(
 		syncPathShards:     extDump.SyncPathShards,
 		syncPathDataShards: extDump.SyncPathDataShards,
 		rsMap:              extDump.RSMap,
+		nativePITR:         extDump.NativePITR,
+		nativePITRChunks:   extDump.NativePITRChunks,
+		nativeBigDocs:      extDump.NativeBigDocs,
 	}
 	restoreMeta := extDump.RestoreMeta
 

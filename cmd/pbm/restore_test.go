@@ -107,6 +107,43 @@ func TestCloningValidation(t *testing.T) {
 	}
 }
 
+func TestNativePITRValidation(t *testing.T) {
+	testCases := []struct {
+		desc    string
+		opts    restoreOpts
+		wantErr bool
+	}{
+		{
+			desc:    "native pitr with external",
+			opts:    restoreOpts{extern: true, nativePITR: "1682093090,9"},
+			wantErr: false,
+		},
+		{
+			desc:    "native pitr without external",
+			opts:    restoreOpts{nativePITR: "1682093090,9"},
+			wantErr: true,
+		},
+		{
+			desc:    "native pitr with ts",
+			opts:    restoreOpts{extern: true, nativePITR: "1682093090,9", ts: "1682093000,1"},
+			wantErr: true,
+		},
+		{
+			desc:    "native pitr with exit",
+			opts:    restoreOpts{extern: true, nativePITR: "1682093090,9", exit: true},
+			wantErr: true,
+		},
+	}
+	for _, tC := range testCases {
+		t.Run(tC.desc, func(t *testing.T) {
+			err := validateExternalOpts(&tC.opts)
+			if (err != nil) != tC.wantErr {
+				t.Errorf("Invalid validation error: wantErr=%v, got=%v", tC.wantErr, err)
+			}
+		})
+	}
+}
+
 func TestParseCLINumInsertionWorkersOption(t *testing.T) {
 	var num int32 = 1
 
