@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -49,18 +50,18 @@ type PosReader interface {
 // posTrackingReader is a type for reading from a file and being able to determine
 // what position the file is at.
 type posTrackingReader struct {
-	pos int64 // updated atomically, aligned at the beginning of the struct
+	pos atomic.Int64
 	io.ReadCloser
 }
 
 func (f *posTrackingReader) Read(p []byte) (int, error) {
 	n, err := f.ReadCloser.Read(p)
-	atomic.AddInt64(&f.pos, int64(n))
+	f.pos.Add(int64(n))
 	return n, err
 }
 
 func (f *posTrackingReader) Pos() int64 {
-	return atomic.LoadInt64(&f.pos)
+	return f.pos.Load()
 }
 
 // mixedPosTrackingReader is a type for reading from one file but getting the position of a
@@ -112,10 +113,10 @@ func (f *realBSONFile) Open() (err error) {
 	if err != nil {
 		return fmt.Errorf("error reading BSON file %#q: %v", f.path, err)
 	}
-	posFile := &posTrackingReader{0, file}
+	posFile := &posTrackingReader{atomic.Int64{}, file}
 	if f.gzip {
 		gzFile, err := gzip.NewReader(posFile)
-		posUncompressedFile := &posTrackingReader{0, gzFile}
+		posUncompressedFile := &posTrackingReader{atomic.Int64{}, gzFile}
 		if err != nil {
 			return fmt.Errorf("error decompressing compressed BSON file %#q: %v", f.path, err)
 		}
@@ -133,7 +134,7 @@ func (f *realBSONFile) Open() (err error) {
 // The Read, Write and Close methods of the intents.file interface is implemented here by the
 // embedded os.File, the Write will return an error and not succeed.
 type realMetadataFile struct {
-	pos int64 // updated atomically, aligned at the beginning of the struct
+	pos atomic.Int64
 	io.ReadCloser
 	path string
 	// errorWrite adds a Write() method to this object allowing it to be an
@@ -167,18 +168,18 @@ func (f *realMetadataFile) Open() (err error) {
 
 func (f *realMetadataFile) Read(p []byte) (int, error) {
 	n, err := f.ReadCloser.Read(p)
-	atomic.AddInt64(&f.pos, int64(n))
+	f.pos.Add(int64(n))
 	return n, err
 }
 
 func (f *realMetadataFile) Pos() int64 {
-	return atomic.LoadInt64(&f.pos)
+	return f.pos.Load()
 }
 
 // stdinFile implements the intents.file interface. They allow intents to read single collections
 // from standard input.
 type stdinFile struct {
-	pos int64 // updated atomically, aligned at the beginning of the struct
+	pos atomic.Int64
 	io.Reader
 	errorWriter
 }
@@ -191,12 +192,12 @@ func (f *stdinFile) Open() error {
 
 func (f *stdinFile) Read(p []byte) (int, error) {
 	n, err := f.Reader.Read(p)
-	atomic.AddInt64(&f.pos, int64(n))
+	f.pos.Add(int64(n))
 	return n, err
 }
 
 func (f *stdinFile) Pos() int64 {
-	return atomic.LoadInt64(&f.pos)
+	return f.pos.Load()
 }
 
 // Close is part of the intents.file interface. After Close is called, Read will fail.
@@ -213,7 +214,6 @@ func (restore *MongoRestore) getInfoFromFile(filename string) (string, FileType,
 	metadataFullPath := ""
 
 	collName := ""
-	unescapedCollName := ""
 
 	fileType := UnknownFileType
 	var err error
@@ -252,26 +252,31 @@ func (restore *MongoRestore) getInfoFromFile(filename string) (string, FileType,
 	// (1) $admin.system.users
 	// (2) $admin.system.roles
 	// (3) $admin.system.version
+	fromMetadata := false
 	if strings.Contains(collName, "%24") && len(collName) == 238 {
 		collName, err = restore.getCollectionNameFromMetadata(metadataFullPath)
 		if err != nil {
 			return "", UnknownFileType, err
 		}
+		fromMetadata = true
 	}
 
-	// Unescape the finalized collection name and return it.
-	unescapedCollName, err = url.QueryUnescape(collName)
-	if err != nil {
-		return "", UnknownFileType, fmt.Errorf(
-			"error parsing collection name from filename %#q: %v",
-			baseFileName,
-			err,
-		)
+	// The name from a metadata file is the real collection name and must not be
+	// unescaped, since the real name may itself contain escape sequences.
+	if !fromMetadata {
+		collName, err = url.QueryUnescape(collName)
+		if err != nil {
+			return "", UnknownFileType, fmt.Errorf(
+				"error parsing collection name from filename %#q: %v",
+				baseFileName,
+				err,
+			)
+		}
 	}
-	return unescapedCollName, fileType, nil
+	return collName, fileType, nil
 }
 
-// getCollectionNameFromMetadata returns the escaped collection name from a metadata file on disk.
+// getCollectionNameFromMetadata returns the real collection name from a metadata file on disk.
 // It returns the collection name found in the metadata file under the `collectionName` field. This
 // is only valid for newer metadata files and metadata files with truncated names, as there may be
 // older metadata files that have no `collectionName` field.
@@ -428,6 +433,42 @@ func (restore *MongoRestore) CreateIntentForOplog() error {
 	return nil
 }
 
+var authCollections = []string{
+	intents.FauxUsersCollection,
+	intents.FauxRolesCollection,
+	intents.FauxAuthVersionCollection,
+}
+
+// validateDumpCollectionName rejects collection names that no mongodump could
+// have written. Their presence indicates a hand-assembled archive, and the faux
+// auth collections would otherwise be merged into admin.system.users.
+func validateDumpCollectionName(db string, collection string) error {
+	if collection == "" {
+		return fmt.Errorf("found empty collection name; this dump may be corrupted")
+	}
+	if slices.Contains(authCollections, collection) {
+		if db == "admin" {
+			return fmt.Errorf(
+				"found special collection %#q in a dump of the admin database; this dump may be corrupted",
+				collection,
+			)
+		}
+		return nil
+	}
+
+	invalid := strings.ContainsAny(collection, util.InvalidCollectionChars) ||
+		strings.HasPrefix(collection, common.TimeseriesBucketPrefix+"system.")
+
+	if invalid {
+		return fmt.Errorf(
+			"found collection with an invalid name, %#q; this dump may be corrupted",
+			collection,
+		)
+	}
+
+	return nil
+}
+
 // CreateIntentsForDB drills down into the dir folder, creating intents
 // for all of the collection dump files it finds for the db database.
 func (restore *MongoRestore) CreateIntentsForDB(db string, dir archive.DirLike) (err error) {
@@ -437,7 +478,6 @@ func (restore *MongoRestore) CreateIntentsForDB(db string, dir archive.DirLike) 
 	if err != nil {
 		return fmt.Errorf("error reading db folder %v: %v", db, err)
 	}
-	usesMetadataFiles := hasMetadataFiles(entries)
 	for _, entry := range entries {
 		if entry.IsDir() {
 			log.Logvf(log.Always, `don't know what to do with subdirectory %#q, skipping...`,
@@ -453,38 +493,47 @@ func (restore *MongoRestore) CreateIntentsForDB(db string, dir archive.DirLike) 
 			switch fileType {
 			case BSONFileType:
 				var skip bool
-				// Dumps of a single database (i.e. with the -d flag) may contain special
-				// db-specific files that start with a "$" (for example, $admin.system.users
-				// holds the users for a database that was dumped with --dumpDbUsersAndRoles enabled).
-				// If these special files manage to be included in a dump directory during a full
-				// (multi-db) restore, we should ignore them.
-				if restore.ToolOptions.Namespace != nil && restore.ToolOptions.DB == "" &&
-					strings.HasPrefix(collection, "$") {
-					log.Logvf(
-						log.DebugLow,
-						"not restoring special collection %#q",
-						db+"."+collection,
-					)
-					skip = true
+
+				if err := validateDumpCollectionName(db, collection); err != nil {
+					return err
 				}
-				// TOOLS-717: disallow restoring to the system.profile collection.
-				// Server versions >= 3.0.3 disallow user inserts to system.profile so
-				// it would likely fail anyway.
-				if collection == "system.profile" {
-					log.Logvf(
-						log.DebugLow,
-						"skipping restore of system.profile collection in %#q",
-						db,
-					)
-					skip = true
-				}
-				// skip restoring the indexes collection if we are using metadata
-				// files to store index information, to eliminate redundancy
-				if collection == "system.indexes" && usesMetadataFiles {
-					log.Logvf(log.DebugLow,
-						"not restoring system.indexes collection because database %#q "+
-							"has .metadata.json files", db)
-					skip = true
+
+				switch {
+				case slices.Contains(authCollections, collection):
+					// Dumps of a single database (i.e. with the -d flag) may contain special
+					// db-specific files that start with a "$" (for example, $admin.system.users
+					// holds the users for a database that was dumped with --dumpDbUsersAndRoles enabled).
+					// If these special files manage to be included in a dump directory during a full
+					// (multi-db) restore, we should ignore them.
+					if restore.ToolOptions.Namespace != nil && restore.ToolOptions.DB == "" {
+						log.Logvf(
+							log.DebugLow,
+							"not restoring db-specific auth collection %#q",
+							db+"."+collection,
+						)
+						skip = true
+					}
+				default:
+					// TOOLS-717: disallow restoring to the system.profile collection.
+					// Server versions >= 3.0.3 disallow user inserts to system.profile so
+					// it would likely fail anyway.
+					if collection == "system.profile" {
+						log.Logvf(
+							log.DebugLow,
+							"skipping restore of system.profile collection in %#q",
+							db,
+						)
+						skip = true
+					}
+					// system.indexes was only written by dumps from servers older than
+					// 3.0, which are no longer supported. Index information now comes
+					// from .metadata.json files.
+					if collection == "system.indexes" {
+						log.Logvf(log.Always,
+							"not restoring system.indexes collection in database %#q; "+
+								"restoring dumps from servers older than 4.2 is not supported", db)
+						skip = true
+					}
 				}
 
 				checkSourceNS := db + "." + strings.TrimPrefix(
@@ -508,6 +557,7 @@ func (restore *MongoRestore) CreateIntentsForDB(db string, dir archive.DirLike) 
 					)
 					skip = true
 				}
+
 				destNS := restore.renamer.Get(sourceNS)
 				destDB, destC := util.SplitNamespace(destNS)
 				destC = strings.TrimPrefix(destC, common.TimeseriesBucketPrefix)
@@ -590,7 +640,6 @@ func (restore *MongoRestore) CreateIntentsForDB(db string, dir archive.DirLike) 
 					continue
 				}
 
-				usesMetadataFiles = true
 				destNS := restore.renamer.Get(sourceNS)
 				rnDB, rnC := util.SplitNamespace(destNS)
 				intent := &intents.Intent{
@@ -683,6 +732,12 @@ func (restore *MongoRestore) CreateIntentForCollection(
 		return fmt.Errorf("file %#q does not have .bson or .bson.gz extension", bsonFile.Path())
 	}
 
+	// This must happen before the bucket prefix is stripped below, since
+	// stripping it is what turns a crafted name into a faux auth collection.
+	if err := validateDumpCollectionName(db, collection); err != nil {
+		return err
+	}
+
 	var isTimeseries bool
 	if strings.HasPrefix(bsonFile.Name(), common.TimeseriesBucketPrefix) {
 		isTimeseries = true
@@ -765,16 +820,6 @@ func (restore *MongoRestore) CreateIntentForCollection(
 	return nil
 }
 
-// helper for searching a list of FileInfo for metadata files.
-func hasMetadataFiles(files []archive.DirLike) bool {
-	for _, file := range files {
-		if strings.HasSuffix(file.Name(), ".metadata.json") {
-			return true
-		}
-	}
-	return false
-}
-
 // handleBSONInsteadOfDirectory updates -d and -c settings based on
 // the path to the BSON file passed to mongorestore. This is only
 // applicable if the target path points to a .bson file.
@@ -816,7 +861,10 @@ func (restore *MongoRestore) handleBSONInsteadOfDirectory(path string) error {
 			restore.ToolOptions.DB,
 		)
 	}
-	return nil
+
+	// An inferred name never passed through the --collection validation in
+	// ParseAndValidateOptions, so it gets checked here instead.
+	return validateDumpCollectionName(restore.ToolOptions.DB, restore.ToolOptions.Collection)
 }
 
 type actualPath struct {

@@ -67,6 +67,10 @@ type Compressor struct {
 	// This allows us to quickly reset the table for reuse,
 	// without having to zero everything.
 	inUse [htSize / 32]uint32
+
+	// Dictionary state, used only by CompressBlockWithDict (see block_dict.go).
+	dict     []byte
+	dictData *dictData
 }
 
 // Get returns the position of a presumptive match for the hash h.
@@ -94,7 +98,7 @@ func (c *Compressor) put(h uint32, si int) {
 
 func (c *Compressor) reset() { c.inUse = [htSize / 32]uint32{} }
 
-var compressorPool = sync.Pool{New: func() interface{} { return new(Compressor) }}
+var compressorPool = sync.Pool{New: func() any { return new(Compressor) }}
 
 func CompressBlock(src, dst []byte) (int, error) {
 	c := compressorPool.Get().(*Compressor)
@@ -316,6 +320,7 @@ type CompressorHC struct {
 	large *hcTables[int32] // Allocated on first use.
 	// Whether the tables have been used and need to be reset before reuse.
 	smallDirty, largeDirty bool
+	dict                   *hcDict // for CompressBlockWithDict
 }
 
 type hcPosition interface {
@@ -330,6 +335,9 @@ type hcTables[T hcPosition] struct {
 	// position is inserted, before it can be read, so it never needs to be
 	// reset.
 	chainTable [winSize]T
+	// start is where compression starts in the source; what precedes it is
+	// a dictionary. Always 0 in the small tables.
+	start int
 }
 
 // findRunMatch returns the same match as the chain walk in compressBlockHC,
@@ -450,7 +458,7 @@ func runLength(src []byte, i int, b byte, max int) int {
 	return max
 }
 
-var compressorHCPool = sync.Pool{New: func() interface{} { return new(CompressorHC) }}
+var compressorHCPool = sync.Pool{New: func() any { return new(CompressorHC) }}
 
 func CompressBlockHC(src, dst []byte, depth CompressionLevel) (int, error) {
 	c := compressorHCPool.Get().(*CompressorHC)
@@ -478,9 +486,14 @@ func (c *CompressorHC) CompressBlock(src, dst []byte, depth CompressionLevel) (i
 		c.large.hashTable = [htSize]int32{}
 	}
 	c.largeDirty = true
+	c.large.start = 0
 	return compressBlockHC(c.large, src, dst, depth)
 }
 
+// compressBlockHC compresses src[t.start:]. Matches may refer to
+// src[:t.start], a dictionary, whose positions must already be in t.
+// t.start is a field rather than an argument so that it does not take a
+// register in the loop.
 func compressBlockHC[T hcPosition](t *hcTables[T], src, dst []byte, depth CompressionLevel) (_ int, err error) {
 	defer recoverBlock(&err)
 	// Short destinations are caught by bounds checks, recovered above. Cap dst
@@ -488,16 +501,16 @@ func compressBlockHC[T hcPosition](t *hcTables[T], src, dst []byte, depth Compre
 	dst = dst[:len(dst):len(dst)]
 
 	// Return 0, nil only if the destination buffer size is < CompressBlockBound.
-	isNotCompressible := len(dst) < CompressBlockBound(len(src))
+	isNotCompressible := len(dst) < CompressBlockBound(len(src)-t.start)
 
 	// adaptSkipLog sets how quickly the compressor begins skipping blocks when data is incompressible.
 	// This significantly speeds up incompressible data and usually has very small impact on compression.
 	// bytes to skip =  1 + (bytes since last match >> adaptSkipLog)
 	const adaptSkipLog = 7
 
-	var si, di, anchor int
+	si, di, anchor := t.start, 0, t.start
 	sn := len(src) - mfLimit
-	if sn <= 0 {
+	if sn <= si {
 		goto lastLiterals
 	}
 
@@ -572,10 +585,7 @@ func compressBlockHC[T hcPosition](t *hcTables[T], src, dst []byte, depth Compre
 			// chain each to its predecessor and leave the last one in the
 			// hash table. The loop rolls its 4-byte hash input forward from
 			// si, so this is only done when it starts at si+1.
-			n := k - minMatch
-			if n > mLen-1 {
-				n = mLen - 1
-			}
+			n := min(k-minMatch, mLen-1)
 			for j := si + 1; j <= si+n; j++ {
 				t.chainTable[j&winMask] = T(j - 1)
 			}
@@ -636,7 +646,7 @@ func compressBlockHC[T hcPosition](t *hcTables[T], src, dst []byte, depth Compre
 		}
 	}
 
-	if isNotCompressible && anchor == 0 {
+	if isNotCompressible && di == 0 { // no sequence written
 		// Incompressible.
 		return 0, nil
 	}
@@ -659,7 +669,7 @@ lastLiterals:
 	di++
 
 	// Write the last literals.
-	if isNotCompressible && di >= anchor {
+	if isNotCompressible && di >= anchor-t.start {
 		// Incompressible.
 		return 0, nil
 	}
