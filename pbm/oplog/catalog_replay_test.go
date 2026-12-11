@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 
 	"github.com/percona/percona-backup-mongodb/pbm/defs"
 	"github.com/percona/percona-backup-mongodb/pbm/errors"
@@ -22,7 +23,14 @@ type catalogTestMDB struct {
 
 func (d *catalogTestMDB) getChunkUUID(_ context.Context, id bson.ObjectID) (bson.Binary, error) {
 	d.lookups = append(d.lookups, id)
-	return d.chunks[id], d.lookupErr
+	if d.lookupErr != nil {
+		return bson.Binary{}, d.lookupErr
+	}
+	uuid, ok := d.chunks[id]
+	if !ok {
+		return bson.Binary{}, mongo.ErrNoDocuments
+	}
+	return uuid, nil
 }
 
 func TestConfigCollectionsOpSelectedRequiresNamespaceID(t *testing.T) {
@@ -50,6 +58,41 @@ func TestConfigChunkUUIDRequiresChunkID(t *testing.T) {
 	_, err = configChunkUUID(&wrongIDType, mdb)
 	require.ErrorContains(t, err, "invalid or missing chunk _id")
 	require.Empty(t, mdb.lookups)
+}
+
+func TestConfigChunkUUIDRejectsMalformedOplogUUID(t *testing.T) {
+	tests := []struct {
+		name  string
+		value any
+	}{
+		{"wrong type", "not a UUID"},
+		{"wrong subtype", bson.Binary{Subtype: bson.TypeBinaryGeneric, Data: make([]byte, 16)}},
+		{"wrong length", bson.Binary{Subtype: bson.TypeBinaryUUID, Data: make([]byte, 15)}},
+	}
+
+	for _, operation := range []string{"i", "u"} {
+		for _, test := range tests {
+			t.Run(operation+"/"+test.name, func(t *testing.T) {
+				mdb := &catalogTestMDB{}
+				op := Record{
+					Operation: operation,
+					Namespace: defs.ConfigChunksNS,
+					Object:    bson.D{{"uuid", test.value}},
+					Query:     bson.D{{"_id", bson.NewObjectID()}},
+				}
+
+				_, err := configChunkUUID(&op, mdb)
+				require.ErrorContains(t, err, "invalid UUID in config.chunks")
+				require.Empty(t, mdb.lookups)
+			})
+		}
+	}
+}
+
+func TestConfigChunkUUIDRequiresUUIDOnInsert(t *testing.T) {
+	op := Record{Operation: "i", Namespace: defs.ConfigChunksNS}
+	_, err := configChunkUUID(&op, &catalogTestMDB{})
+	require.ErrorContains(t, err, "missing UUID in config.chunks insert")
 }
 
 func TestSelectiveCatalogReplayWithEmptyCatalog(t *testing.T) {

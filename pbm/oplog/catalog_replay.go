@@ -7,6 +7,7 @@ import (
 
 	"github.com/mongodb/mongo-tools/common/bsonutil"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 
 	"github.com/percona/percona-backup-mongodb/pbm/defs"
 	"github.com/percona/percona-backup-mongodb/pbm/errors"
@@ -94,11 +95,7 @@ func (o *OplogRestore) isSelectiveConfigDatabaseOp(op *Record) bool {
 }
 
 func (o *OplogRestore) isSelectiveCollectionRoutingOp(op *Record) bool {
-	if !o.isSelectiveCollectionRoutingEnabled() {
-		return false
-	}
-
-	return op.Namespace == defs.ConfigCollectionsNS || op.Namespace == defs.ConfigChunksNS
+	return o.isSelectiveConfigCollectionOp(op) || o.isSelectiveConfigChunkOp(op)
 }
 
 func (o *OplogRestore) isSelectiveConfigCollectionOp(op *Record) bool {
@@ -198,21 +195,25 @@ func configChunkUUID(op *Record, mdb mDBCl) ([]byte, error) {
 	if op.Operation == "i" || op.Operation == "u" {
 		if value, err := bsonutil.FindValueByKey("uuid", &op.Object); err == nil {
 			uuid, ok := value.(bson.Binary)
-			if !ok || uuid.Subtype != bson.TypeBinaryUUID {
-				return nil, nil
+			if !ok || uuid.Subtype != bson.TypeBinaryUUID || len(uuid.Data) != 16 {
+				return nil, errors.Errorf("invalid UUID in config.chunks %q entry", op.Operation)
 			}
 			return uuid.Data, nil
 		}
 	}
 
+	// An insert without a UUID is invalid.
 	// For an update without a UUID or a delete, look up the chunk by _id.
 	var idDoc *bson.D
 	switch op.Operation {
+	case "i":
+		return nil, errors.New("missing UUID in config.chunks insert")
 	case "u":
 		idDoc = &op.Query
 	case "d":
 		idDoc = &op.Object
 	default:
+		// Other operation types don't need a chunk UUID.
 		return nil, nil
 	}
 
@@ -223,11 +224,11 @@ func configChunkUUID(op *Record, mdb mDBCl) ([]byte, error) {
 	}
 
 	uuid, err := mdb.getChunkUUID(context.TODO(), chunkID)
-	if err != nil {
-		return nil, err
-	}
-	if uuid.Subtype != bson.TypeBinaryUUID {
+	if errors.Is(err, mongo.ErrNoDocuments) {
 		return nil, nil
+	}
+	if err != nil {
+		return nil, errors.Wrap(err, "get chunk UUID from live catalog")
 	}
 	return uuid.Data, nil
 }

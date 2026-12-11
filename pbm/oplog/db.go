@@ -103,7 +103,7 @@ func (d *mDB) documentExists(ctx context.Context, ns string, id any) (bool, erro
 }
 
 // getChunkUUID reads the collection UUID from the current config.chunks record.
-// A missing chunk returns a zero value without an error.
+// A missing chunk is reported as mongo.ErrNoDocuments.
 func (d *mDB) getChunkUUID(ctx context.Context, id bson.ObjectID) (bson.Binary, error) {
 	var doc struct {
 		UUID bson.Binary `bson:"uuid"`
@@ -111,9 +111,6 @@ func (d *mDB) getChunkUUID(ctx context.Context, id bson.ObjectID) (bson.Binary, 
 	err := d.m.Database("config").Collection("chunks").
 		FindOne(ctx, bson.D{{"_id", id}}, options.FindOne().SetProjection(bson.D{{"_id", 0}, {"uuid", 1}})).
 		Decode(&doc)
-	if errors.Is(err, mongo.ErrNoDocuments) {
-		return bson.Binary{}, nil
-	}
 	if err != nil {
 		return bson.Binary{}, errors.Wrapf(err, "look up UUID for config.chunks _id %v", id)
 	}

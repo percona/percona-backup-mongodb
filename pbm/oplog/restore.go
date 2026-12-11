@@ -701,7 +701,7 @@ func (o *OplogRestore) handleOp(oe db.Oplog) error {
 
 	selected, err := o.isOpSelected(&oe)
 	if err != nil {
-		return err
+		return errors.Wrapf(err, "select oplog entry %q on %s at %v", oe.Operation, oe.Namespace, oe.Timestamp)
 	}
 
 	if !selected || !o.isOpForCloning(&oe) || isRoutingDocExcluded(&oe, &o.sessUUID) {
@@ -1086,7 +1086,7 @@ func (o *OplogRestore) handleNonTxnOp(op db.Oplog) error {
 
 	selected, err := o.isOpSelected(&op)
 	if err != nil {
-		return err
+		return errors.Wrapf(err, "select oplog entry %q on %s at %v", op.Operation, op.Namespace, op.Timestamp)
 	}
 
 	catalogUUID := o.configCollectionWriteUUID(&op)
