@@ -9,33 +9,6 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
-// validIndexOptions are taken from https://github.com/mongodb/mongo/blob/master/src/mongo/db/index/index_descriptor.h
-var validIndexOptions = map[string]bool{
-	"2dsphereIndexVersion":    true,
-	"background":              true,
-	"bits":                    true,
-	"bucketSize":              true,
-	"coarsestIndexedLevel":    true,
-	"collation":               true,
-	"default_language":        true,
-	"expireAfterSeconds":      true,
-	"finestIndexedLevel":      true,
-	"key":                     true,
-	"language_override":       true,
-	"max":                     true,
-	"min":                     true,
-	"name":                    true,
-	"ns":                      true,
-	"partialFilterExpression": true,
-	"sparse":                  true,
-	"storageEngine":           true,
-	"textIndexVersion":        true,
-	"unique":                  true,
-	"v":                       true,
-	"weights":                 true,
-	"wildcardProjection":      true,
-}
-
 const epsilon = 1e-9
 
 func IsIndexKeysEqual(indexKey1 bson.D, indexKey2 bson.D) bool {
@@ -105,9 +78,8 @@ func ConvertLegacyIndexKeys(indexKey bson.D, ns string) {
 	}
 }
 
-// ConvertLegacyIndexKeyValue provides ConvertLegacyIndexKeys’s implementation
-// without logging or mutating inputs. It just returns the normalized value
-// and a boolean that indicates whether the value was normalized/converted.
+// ConvertLegacyIndexKeyValue returns the normalized value and a boolean that indicates whether the
+// value was normalized/converted.
 func ConvertLegacyIndexKeyValue(value any) (any, bool) {
 	switch v := value.(type) {
 	case int:
@@ -143,27 +115,6 @@ func ConvertLegacyIndexKeyValue(value any) (any, bool) {
 	}
 
 	return value, false
-}
-
-// ConvertLegacyIndexOptions removes options that don't match a known list of index options.
-// It is preferable to use the ignoreUnknownIndexOptions on the createIndex command to
-// force the server to do this task. But that option was only added in 4.1.9. So for
-// pre 3.4 indexes being added to servers 3.4 - 4.2, we must strip the options in the client.
-// This function processes the indexes Options inside collection dump.
-func ConvertLegacyIndexOptions(indexOptions bson.M) {
-	var converted bool
-	originalJSONString := CreateExtJSONString(indexOptions)
-	for key := range indexOptions {
-		if _, ok := validIndexOptions[key]; !ok {
-			delete(indexOptions, key)
-			converted = true
-		}
-	}
-	if converted {
-		newJSONString := CreateExtJSONString(indexOptions)
-		log.Logvf(log.Always, "convertLegacyIndexes: converted index options %#q to %#q",
-			originalJSONString, newJSONString)
-	}
 }
 
 // CreateExtJSONString stringifies doc as Extended JSON. It does not error

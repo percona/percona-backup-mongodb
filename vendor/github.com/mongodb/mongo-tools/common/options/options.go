@@ -19,6 +19,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/goccy/go-yaml"
+	"github.com/goccy/go-yaml/ast"
 	flags "github.com/jessevdk/go-flags"
 	"github.com/mongodb/mongo-tools/common/failpoint"
 	"github.com/mongodb/mongo-tools/common/log"
@@ -28,7 +30,6 @@ import (
 	"github.com/pkg/errors"
 	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/connstring"
-	"gopkg.in/yaml.v2"
 )
 
 // XXX Force these true as the Go driver supports them always.  Once the
@@ -43,10 +44,24 @@ func ConflictingArgsErrorFormat(optionName, uriValue, cliValue, cliOptionName st
 	return fmt.Errorf(
 		"Invalid Options: Cannot specify different %s in connection URI and command-line option %#q was specified in the URI and %#q was specified in the %s option",
 		optionName,
-		uriValue,
-		cliValue,
+		redactOptionValue(optionName, uriValue),
+		redactOptionValue(optionName, cliValue),
 		cliOptionName,
 	)
+}
+
+// redactOptionValue hides values of options that carry credentials and sanitizes
+// any connection-string-shaped values for all other options.
+func redactOptionValue(optionName, value string) string {
+	lowerOptionName := strings.ToLower(optionName)
+	if strings.Contains(lowerOptionName, "password") ||
+		strings.Contains(lowerOptionName, "secret") ||
+		strings.Contains(lowerOptionName, "token") ||
+		strings.Contains(lowerOptionName, "credential") {
+		return util.RedactedValue
+	}
+
+	return util.SanitizeURI(value)
 }
 
 const deprecationWarningSSLAllow = "WARNING: --sslAllowInvalidCertificates and --sslAllowInvalidHostnames are deprecated, please use --tlsInsecure instead"
@@ -166,8 +181,8 @@ type SSL struct {
 	SSLPEMKeyFile       string `long:"sslPEMKeyFile" value-name:"<filename>" description:"the .pem file containing the certificate and key"`
 	SSLPEMKeyPassword   string `long:"sslPEMKeyPassword" value-name:"<password>" description:"the password to decrypt the sslPEMKeyFile, if necessary"`
 	SSLCRLFile          string `long:"sslCRLFile" value-name:"<filename>" description:"the .pem file containing the certificate revocation list"`
-	SSLAllowInvalidCert bool   `long:"sslAllowInvalidCertificates" hidden:"true" description:"bypass the validation for server certificates"`
-	SSLAllowInvalidHost bool   `long:"sslAllowInvalidHostnames" hidden:"true" description:"bypass the validation for server name"`
+	SSLAllowInvalidCert bool   `long:"sslAllowInvalidCertificates" hidden:"true" description:"bypass the validation for server's certificate chain and host name, like tlsInsecure"`
+	SSLAllowInvalidHost bool   `long:"sslAllowInvalidHostnames" hidden:"true" description:"bypass the validation for server's certificate chain and host name, like tlsInsecure"`
 	SSLFipsMode         bool   `long:"sslFIPSMode" description:"use FIPS mode of the installed openssl library"`
 	TLSInsecure         bool   `long:"tlsInsecure" description:"bypass the validation for server's certificate chain and host name"`
 }
@@ -421,7 +436,11 @@ func (ssl *SSL) pemKeyFileHasEncryptedKey() (bool, error) {
 func NewURI(unparsed string) (*URI, error) {
 	cs, err := connstring.Parse(unparsed)
 	if err != nil {
-		return nil, fmt.Errorf("error parsing URI from %v: %v", unparsed, err)
+		return nil, fmt.Errorf(
+			"error parsing URI from %v: %v",
+			util.SanitizeURI(unparsed),
+			util.SanitizeURIError(err, unparsed),
+		)
 	}
 	return &URI{ConnectionString: cs.String(), ConnString: cs}, nil
 }
@@ -608,27 +627,51 @@ func (opts *ToolOptions) ParseConfigFile(args []string) error {
 
 	// Unmarshal the config file as a top-level YAML file.
 	var config struct {
-		Password            string `yaml:"password"`
-		ConnectionString    string `yaml:"uri"`
-		SSLPEMKeyPassword   string `yaml:"sslPEMKeyPassword"`
-		DestinationPassword string `yaml:"destinationPassword"`
+		Password            configString `yaml:"password"`
+		ConnectionString    configString `yaml:"uri"`
+		SSLPEMKeyPassword   configString `yaml:"sslPEMKeyPassword"`
+		DestinationPassword configString `yaml:"destinationPassword"`
 	}
-	err = yaml.UnmarshalStrict(configBytes, &config)
+	err = yaml.UnmarshalWithOptions(configBytes, &config, yaml.Strict())
 	if err != nil {
-		return errors.Wrapf(err, "error parsing config file %s", opts.ConfigPath)
+		// FormatError with inclSource disabled keeps the offending line, and any credential on
+		// it, out of the message that reaches the logs.
+		return errors.Wrapf(
+			errors.New(yaml.FormatError(err, false, false)),
+			"error parsing config file %s",
+			opts.ConfigPath,
+		)
 	}
 
 	// Assign each parsed value to its respective ToolOptions field.
-	opts.Password = config.Password
-	opts.ConnectionString = config.ConnectionString
-	opts.SSLPEMKeyPassword = config.SSLPEMKeyPassword
+	opts.Password = string(config.Password)
+	opts.ConnectionString = string(config.ConnectionString)
+	opts.SSLPEMKeyPassword = string(config.SSLPEMKeyPassword)
 
 	// Mongomirror has an extra option to set.
 	for _, extraOpt := range opts.extraOptionsRegistry {
 		if destinationAuth, ok := extraOpt.(DestinationAuthOptions); ok {
-			destinationAuth.SetDestinationPassword(config.DestinationPassword)
+			destinationAuth.SetDestinationPassword(string(config.DestinationPassword))
 			break
 		}
+	}
+
+	return nil
+}
+
+// configString is a YAML string field that preserves the scalar's original text. Decoding an
+// unquoted scalar such as `1.00`, `TRUE`, or `0123` into a plain string resolves it to a number or
+// boolean and reformats it, which would silently change a password that happens to look numeric.
+type configString string
+
+func (s *configString) UnmarshalYAML(node ast.Node) error {
+	switch n := node.(type) {
+	case *ast.StringNode:
+		*s = configString(n.Value)
+	case *ast.NullNode:
+		*s = ""
+	default:
+		*s = configString(node.String())
 	}
 
 	return nil
@@ -643,20 +686,21 @@ func (opts *ToolOptions) setURIFromPositionalArg(args []string) ([]string, error
 		if arg == "" {
 			continue
 		}
-		cs, err := connstring.Parse(arg)
-		if err == nil {
-			if foundURI {
-				return []string{}, fmt.Errorf(
-					"too many URIs found in positional arguments: only one URI can be set as a positional argument",
-				)
-			}
-			foundURI = true
-			parsedURI = cs
-		} else if err.Error() == "error parsing uri: scheme must be \"mongodb\" or \"mongodb+srv\"" {
+		if !hasURIScheme(arg) {
 			newArgs = append(newArgs, arg)
-		} else {
-			return []string{}, err
+			continue
 		}
+		cs, err := connstring.Parse(arg)
+		if err != nil {
+			return []string{}, util.SanitizeURIError(err, arg)
+		}
+		if foundURI {
+			return []string{}, fmt.Errorf(
+				"too many URIs found in positional arguments: only one URI can be set as a positional argument",
+			)
+		}
+		foundURI = true
+		parsedURI = cs
 	}
 
 	if foundURI { // Successfully parsed a URI
@@ -672,6 +716,14 @@ func (opts *ToolOptions) setURIFromPositionalArg(args []string) ([]string, error
 	return newArgs, nil
 }
 
+// hasURIScheme reports whether arg begins with one of the MongoDB connection string schemes. The
+// driver's parser rejects anything else, but since 2.10.1 it redacts the details of its errors, so
+// a plain positional argument can no longer be recognized by the error it produces.
+func hasURIScheme(arg string) bool {
+	return strings.HasPrefix(arg, connstring.SchemeMongoDB+"://") ||
+		strings.HasPrefix(arg, connstring.SchemeMongoDBSRV+"://")
+}
+
 // NormalizeOptionsAndURI syncs the connection string and toolOptions objects.
 // It returns an error if there is any conflict between options and the connection string.
 // If a value is set on the options, but not the connection string, that value is added to the
@@ -679,6 +731,9 @@ func (opts *ToolOptions) setURIFromPositionalArg(args []string) ([]string, error
 // that value is added to the options.
 func (opts *ToolOptions) NormalizeOptionsAndURI() error {
 	if opts.URI == nil || opts.ConnectionString == "" {
+		if err := validatePort(opts.Port); err != nil {
+			return err
+		}
 		// If URI not provided, get replica set name and generate connection string
 		_, opts.ReplicaSetName = util.SplitHostArg(opts.Host)
 		uri, err := NewURI(util.BuildURI(opts.Host, opts.Port))
@@ -690,7 +745,7 @@ func (opts *ToolOptions) NormalizeOptionsAndURI() error {
 
 	cs, err := connstring.Parse(opts.ConnectionString)
 	if err != nil {
-		return err
+		return util.SanitizeURIError(err, opts.ConnectionString)
 	}
 	err = opts.setOptionsFromURI(cs)
 	if err != nil {
@@ -734,13 +789,31 @@ func (opts *ToolOptions) NormalizeOptionsAndURI() error {
 	return nil
 }
 
+// validatePort checks the --port option. The check lives here rather than in the driver's URI
+// parser, which since 2.10.1 redacts the details of its parse errors: a user who passes a bad
+// --port should be told the port is the problem, not handed a vague "invalid connection string"
+// for a URI they never typed.
+func validatePort(port string) error {
+	if port == "" {
+		return nil
+	}
+	p, err := strconv.Atoi(port)
+	if err != nil {
+		return fmt.Errorf("port must be an integer: %w", err)
+	}
+	if p < 1 || p > 65535 {
+		return fmt.Errorf("port must be an integer from 1-65535 but was %#q", port)
+	}
+	return nil
+}
+
 func (opts *ToolOptions) handleUnknownOption(
 	option string,
 	arg flags.SplitArgument,
 	args []string,
 ) ([]string, error) {
 	if option == "dbpath" || option == "directoryperdb" || option == "journal" {
-		return args, fmt.Errorf("--dbpath and related flags are not supported in 3.0 tools.\n" +
+		return args, fmt.Errorf("--dbpath and related flags are not supported.\n" +
 			"See http://dochub.mongodb.org/core/tools-dbpath-deprecated for more information")
 	}
 

@@ -88,9 +88,6 @@ type MongoRestore struct {
 	includer *ns.Matcher
 	excluder *ns.Matcher
 
-	// indexes belonging to dbs and collections
-	dbCollectionIndexes map[string]collectionIndexes
-
 	indexCatalog *idx.IndexCatalog
 
 	archive *archive.Reader
@@ -106,8 +103,6 @@ type MongoRestore struct {
 	dumpServerVersion db.Version
 	serverVersion     db.Version
 }
-
-type collectionIndexes map[string][]*idx.IndexDocument
 
 // New initializes an instance of MongoRestore according to the provided options.
 func New(opts Options) (*MongoRestore, error) {
@@ -619,8 +614,7 @@ func (restore *MongoRestore) Restore() Result {
 			if intent == nil {
 				return Result{Err: fmt.Errorf("no intent for collection in archive: %#q", ns)}
 			}
-			if intent.IsSystemIndexes() ||
-				intent.IsUsers() ||
+			if intent.IsUsers() ||
 				intent.IsRoles() ||
 				intent.IsAuthVersion() {
 				log.Logvf(log.DebugLow, "special collection %#q found", ns)
@@ -656,11 +650,6 @@ func (restore *MongoRestore) Restore() Result {
 		}
 	}
 
-	err = restore.LoadIndexesFromBSON()
-	if err != nil {
-		return Result{Err: fmt.Errorf("restore error: %v", err)}
-	}
-
 	err = restore.PopulateMetadataForIntents()
 	if err != nil {
 		return Result{Err: fmt.Errorf("restore error: %v", err)}
@@ -675,16 +664,9 @@ func (restore *MongoRestore) Restore() Result {
 	if restore.InputOptions.Archive != "" {
 		restore.manager.UsePrioritizer(restore.archive.Demux.NewPrioritizer(restore.manager))
 	} else if restore.OutputOptions.NumParallelCollections > 1 {
-		// 3.0+ has collection-level locking for writes, so it is most efficient to
-		// prioritize by collection size. Pre-3.0 we try to avoid inserting into collections
-		// in the same database simultaneously due to the database-level locking.
-		// Up to 4.2, foreground index builds take a database-level lock for the entire build,
-		// but this prioritizer is not used for index builds so we don't need to worry about that here.
-		if restore.serverVersion.GTE(db.Version{3, 0, 0}) {
-			restore.manager.Finalize(intents.LongestTaskFirst)
-		} else {
-			restore.manager.Finalize(intents.MultiDatabaseLTF)
-		}
+		// Writes take a collection-level lock, so it is most efficient to prioritize by
+		// collection size.
+		restore.manager.Finalize(intents.LongestTaskFirst)
 	} else {
 		// use legacy restoration order if we are single-threaded
 		restore.manager.Finalize(intents.Legacy)
