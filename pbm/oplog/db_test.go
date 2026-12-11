@@ -78,6 +78,23 @@ func TestGetUUIDForNSv2(t *testing.T) {
 	})
 }
 
+func TestGetChunkUUID(t *testing.T) {
+	ctx := t.Context()
+	db := newMDB(mClient)
+	id := bson.NewObjectID()
+
+	_, err := db.getChunkUUID(ctx, id)
+	require.ErrorIs(t, err, mongo.ErrNoDocuments)
+
+	want := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: make([]byte, 16)}
+	_, err = mClient.Database("config").Collection("chunks").InsertOne(ctx, bson.D{{"_id", id}, {"uuid", want}})
+	require.NoError(t, err)
+
+	uuid, err := db.getChunkUUID(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, want, uuid)
+}
+
 func TestApplyOps(t *testing.T) {
 	db := newMDB(mClient)
 

@@ -14,6 +14,7 @@ import (
 	"github.com/percona/percona-backup-mongodb/pbm/compress"
 	"github.com/percona/percona-backup-mongodb/pbm/defs"
 	"github.com/percona/percona-backup-mongodb/pbm/errors"
+	"github.com/percona/percona-backup-mongodb/pbm/oplog"
 	"github.com/percona/percona-backup-mongodb/pbm/storage"
 	"github.com/percona/percona-backup-mongodb/pbm/util"
 )
@@ -198,44 +199,22 @@ func (r *Restore) configsvrRestoreCollections(
 	nss []string,
 	mapRS util.RSMapFunc,
 ) (util.UuidChunkMap, error) {
-	filepath := path.Join(bcp.Name, mapRS(r.brief.SetName), "config.collections"+bcp.Compression.Suffix())
-	rdr, err := r.bcpStg.SourceReader(filepath)
-	if err != nil {
-		return nil, err
-	}
-	defer rdr.Close()
-
-	rdr, err = compress.Decompress(rdr, bcp.Compression)
-	if err != nil {
-		return nil, err
-	}
-
 	chunkSelector := util.NewUUIDChunkSelector()
 	selected := util.MakeSelectedPred(nss)
 
 	models := []mongo.WriteModel{}
-	buf := make([]byte, archive.MaxBSONSize)
-	for {
-		buf, err = archive.ReadBSONBuffer(rdr, buf[:cap(buf)])
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-
-			return nil, err
-		}
-
-		ns := bson.Raw(buf).Lookup("_id").StringValue()
+	err := r.readConfigCollectionsDump(bcp, mapRS, func(raw bson.Raw) error {
+		ns := raw.Lookup("_id").StringValue()
 		if !selected(ns) {
-			continue
+			return nil
 		}
 
-		chunkSelector.Add(bson.Raw(buf))
+		chunkSelector.Add(raw)
 
 		doc := bson.D{}
-		err = bson.Unmarshal(buf, &doc)
+		err := bson.Unmarshal(raw, &doc)
 		if err != nil {
-			return nil, errors.Wrap(err, "unmarshal")
+			return errors.Wrap(err, "unmarshal")
 		}
 
 		model := mongo.NewReplaceOneModel()
@@ -243,6 +222,10 @@ func (r *Restore) configsvrRestoreCollections(
 		model.SetReplacement(doc)
 		model.SetUpsert(true)
 		models = append(models, model)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	if len(models) == 0 {
@@ -255,6 +238,72 @@ func (r *Restore) configsvrRestoreCollections(
 	}
 
 	return chunkSelector, nil
+}
+
+// readConfigCollectionsDump reuses the BSON buffer between calls to visit.
+func (r *Restore) readConfigCollectionsDump(
+	bcp *backup.BackupMeta,
+	mapRS util.RSMapFunc,
+	visit func(bson.Raw) error,
+) error {
+	filepath := path.Join(bcp.Name, mapRS(r.brief.SetName), defs.ConfigCollectionsNS+bcp.Compression.Suffix())
+	src, err := r.bcpStg.SourceReader(filepath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+
+	rdr, err := compress.Decompress(src, bcp.Compression)
+	if err != nil {
+		return err
+	}
+	defer rdr.Close()
+
+	buf := make([]byte, archive.MaxBSONSize)
+	for {
+		buf, err = archive.ReadBSONBuffer(rdr, buf[:cap(buf)])
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+
+		err = visit(bson.Raw(buf))
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (r *Restore) readCatalogCollections(bcp *backup.BackupMeta) ([]oplog.CatalogCollection, error) {
+	available, err := fetchAvailability(bcp, r.bcpStg)
+	if err != nil {
+		return nil, err
+	}
+	if !available[collectionsNS] {
+		return nil, nil
+	}
+
+	var catalog []oplog.CatalogCollection
+	mapRS := util.MakeReverseRSMapFunc(r.rsMap)
+	err = r.readConfigCollectionsDump(bcp, mapRS, func(raw bson.Raw) error {
+		ns, ok := raw.Lookup("_id").StringValueOK()
+		if !ok {
+			return errors.New("invalid or missing namespace _id in config.collections dump")
+		}
+		subtype, uuid, ok := raw.Lookup("uuid").BinaryOK()
+		if !ok || subtype != bson.TypeBinaryUUID || len(uuid) != 16 {
+			return errors.Errorf("invalid or missing UUID for %q in config.collections dump", ns)
+		}
+		catalog = append(catalog, oplog.CatalogCollection{Namespace: ns, UUID: [16]byte(uuid)})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return catalog, nil
 }
 
 // configsvrRestoreChunks upserts config.chunks documents for selected namespaces

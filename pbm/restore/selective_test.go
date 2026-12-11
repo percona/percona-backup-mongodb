@@ -9,6 +9,9 @@ import (
 
 	"github.com/percona/percona-backup-mongodb/pbm/backup"
 	"github.com/percona/percona-backup-mongodb/pbm/defs"
+	"github.com/percona/percona-backup-mongodb/pbm/oplog"
+	"github.com/percona/percona-backup-mongodb/pbm/storage/fs"
+	"github.com/percona/percona-backup-mongodb/pbm/topo"
 )
 
 func TestFetchAvailability(t *testing.T) {
@@ -63,4 +66,45 @@ func TestFetchAvailability(t *testing.T) {
 			}, got)
 		})
 	}
+}
+
+func TestReadCatalogCollections(t *testing.T) {
+	stg, err := fs.New(&fs.Config{Path: t.TempDir()})
+	require.NoError(t, err)
+
+	const dumpName = "backup/cfg/metadata.json"
+	isConfigSrv := true
+	bcp := &backup.BackupMeta{
+		Name: "backup",
+		Replsets: []backup.BackupReplset{
+			{Name: "cfg", IsConfigSvr: &isConfigSrv, DumpName: dumpName},
+		},
+	}
+	manifest := `{"namespaces":[{"db":"config","collection":"collections","size":100}]}`
+	require.NoError(t, stg.Save(dumpName, bytes.NewBufferString(manifest)))
+
+	orders := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("orders0000000000")}
+	items := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte("items00000000000")}
+	var dump []byte
+	for _, doc := range []bson.D{
+		{{"_id", "sales.orders"}, {"uuid", orders}},
+		{{"_id", "sales.items"}, {"uuid", items}},
+	} {
+		raw, err := bson.Marshal(doc)
+		require.NoError(t, err)
+		dump = append(dump, raw...)
+	}
+	require.NoError(t, stg.Save("backup/cfg/"+defs.ConfigCollectionsNS, bytes.NewReader(dump)))
+
+	r := &Restore{
+		brief:  topo.NodeBrief{SetName: "restored-cfg"},
+		rsMap:  map[string]string{"cfg": "restored-cfg"},
+		bcpStg: stg,
+	}
+	catalog, err := r.readCatalogCollections(bcp)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []oplog.CatalogCollection{
+		{Namespace: "sales.orders", UUID: [16]byte(orders.Data)},
+		{Namespace: "sales.items", UUID: [16]byte(items.Data)},
+	}, catalog)
 }

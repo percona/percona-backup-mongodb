@@ -380,7 +380,7 @@ func (r *Restore) Snapshot(
 		usersAndRoles: bool(usersAndRolesOpt),
 	}
 
-	err = r.applyOplog(ctx, oplogRanges, oplogOption)
+	err = r.applyOplog(ctx, bcp, oplogRanges, oplogOption)
 	if err != nil {
 		return err
 	}
@@ -550,7 +550,7 @@ func (r *Restore) PITR(
 		usersAndRoles: bool(usersAndRolesOpt),
 	}
 
-	err = r.applyOplog(ctx, oplogRanges, &oplogOption)
+	err = r.applyOplog(ctx, bcp, oplogRanges, &oplogOption)
 	if err != nil {
 		return err
 	}
@@ -632,7 +632,7 @@ func (r *Restore) ReplayOplog(ctx context.Context, cmd *ctrl.ReplayCmd, opid ctr
 		end:    &cmd.End,
 		unsafe: true,
 	}
-	err = r.applyOplog(ctx, oplogRanges, &oplogOption)
+	err = r.applyOplog(ctx, nil, oplogRanges, &oplogOption)
 	if err != nil {
 		return err
 	}
@@ -1669,11 +1669,24 @@ func (r *Restore) getcommittedTxn(ctx context.Context) (map[string]bson.Timestam
 	return txn, nil
 }
 
-func (r *Restore) applyOplog(ctx context.Context, ranges []oplogRange, options *applyOplogOption) error {
+func (r *Restore) applyOplog(
+	ctx context.Context,
+	bcp *backup.BackupMeta,
+	ranges []oplogRange,
+	options *applyOplogOption,
+) error {
 	mgoV, err := version.GetMongoVersion(ctx, r.nodeConn)
 	if err != nil || len(mgoV.Version) < 1 {
 		return errors.Wrap(err, "define mongo version")
 	}
+
+	if bcp != nil && r.nodeInfo.IsConfigSrv() && util.IsSelective(options.nss) {
+		options.catalog, err = r.readCatalogCollections(bcp)
+		if err != nil {
+			return errors.Wrap(err, "read catalog collections for oplog replay")
+		}
+	}
+
 	stat := phys.RestoreShardStat{}
 	partial, err := applyOplog(ctx,
 		r.nodeConn,

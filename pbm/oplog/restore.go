@@ -145,6 +145,7 @@ func (c *cloneNS) SetNSPair(nsPair snapshot.CloneNS) {
 // mDBCl represents client interface for MongoDB logic used by OplogRestore
 type mDBCl interface {
 	getUUIDForNS(ctx context.Context, ns string) (bson.Binary, error)
+	getChunkUUID(ctx context.Context, id bson.ObjectID) (bson.Binary, error)
 	ensureCollExists(dbName string) error
 	applyOps(entries []interface{}) error
 	documentExists(ctx context.Context, ns string, id any) (bool, error)
@@ -162,6 +163,7 @@ type OplogRestore struct {
 	excludeNS         *ns.Matcher
 	includeNS         map[string]map[string]bool
 	noUUIDns          *ns.Matcher
+	catalogState      *selectiveCatalogState
 
 	// dist txn prepare entities yet to be committed
 	txnData map[string]Txn
@@ -546,72 +548,47 @@ func (o *OplogRestore) isSelectiveUserOrRoleOp(oe *Record) bool {
 	return false
 }
 
-// isSelectiveConfigDatabasesOp returns true if selective replay is enabled, the current node is config server,
-// and the given oplog entry is both -- from config.databsaes and related to one of the included namespaces.
-func (o *OplogRestore) isSelectiveConfigDatabasesOp(oe *Record) bool {
-	if !o.nodeInfo.IsConfigSrv() || !o.isSelective() {
-		return false
-	}
-
-	if oe.Namespace != defs.ConfigDatabasesNS {
-		return false
-	}
-
-	// create/drop database and movePrimary ops contain o2._id with the database name
-	for _, e := range oe.Query {
-		if e.Key != "_id" {
-			continue
-		}
-
-		d, ok := e.Value.(string)
-		if !ok {
-			return false
-		}
-		_, ok = o.includeNS[d]
-		return ok
-	}
-
-	return false
-}
-
 // isOpSelected will return true if oplog entry passes selection criteria;
 // For non-selective replay all entries will pass, otherwise only operations
 // in included namespaces and allowed operation will be pass. There are
 // exceptions to this rule such as user/rele related operations or
 // operations in system collections at config server nodes that are required.
-func (o *OplogRestore) isOpSelected(oe *Record) bool {
+func (o *OplogRestore) isOpSelected(oe *Record) (bool, error) {
 	if !o.isSelective() {
-		return true
+		return true, nil
 	}
 
 	if o.isSelectiveUserOrRoleOp(oe) {
-		return true
+		return true, nil
 	}
 
-	if o.isSelectiveConfigDatabasesOp(oe) {
-		return true
+	if o.isSelectiveConfigDatabaseOp(oe) || o.isSelectiveCollectionRoutingOp(oe) {
+		return o.isCatalogOpSelected(oe)
 	}
 
 	d, c, _ := strings.Cut(oe.Namespace, ".")
 	colls := o.includeNS[d]
 	if colls[""] || colls[c] {
-		return true
+		return true, nil
 	}
 
 	if oe.Operation != "c" || c != "$cmd" {
-		return false
+		return false, nil
 	}
 
 	cmd := oe.Object[0].Key
-	if cmd == "applyOps" {
-		return true // internal ops of applyOps are checked one by one later
+	switch cmd {
+	case "applyOps":
+		return true, nil // internal ops of applyOps are checked one by one later
+	case "commitTransaction", "abortTransaction":
+		return true, nil // Transaction decisions have no user namespace.
 	}
 	if _, ok := selectedNSSupportedCommands[cmd]; ok {
 		s, _ := oe.Object[0].Value.(string)
-		return colls[s]
+		return colls[s], nil
 	}
 
-	return false
+	return false, nil
 }
 
 // isOpForCloning returns whether op needs to be processed or not in case of cloning NS.
@@ -709,9 +686,25 @@ func (o *OplogRestore) handleOp(oe db.Oplog) error {
 		return nil
 	}
 
-	if o.isOpExcluded(&oe) || !isOpAllowed(&oe) ||
-		!o.isOpSelected(&oe) || !o.isOpForCloning(&oe) ||
-		isRoutingDocExcluded(&oe, &o.sessUUID) {
+	if o.isOpExcluded(&oe) || !isOpAllowed(&oe) {
+		return nil
+	}
+
+	// Select standalone catalog writes in handleNonTxnOp to avoid looking up chunk UUIDs twice.
+	if o.isSelectiveCollectionRoutingOp(&oe) && oe.Operation != "c" {
+		err := o.handleNonTxnOp(oe)
+		if err != nil {
+			return errors.Wrap(err, "applying an entry")
+		}
+		return nil
+	}
+
+	selected, err := o.isOpSelected(&oe)
+	if err != nil {
+		return errors.Wrapf(err, "select oplog entry %q on %s at %v", oe.Operation, oe.Namespace, oe.Timestamp)
+	}
+
+	if !selected || !o.isOpForCloning(&oe) || isRoutingDocExcluded(&oe, &o.sessUUID) {
 		return nil
 	}
 
@@ -1076,9 +1069,35 @@ func (o *OplogRestore) cloneEntry(op *db.Oplog) {
 func (o *OplogRestore) handleNonTxnOp(op db.Oplog) error {
 	// have to handle it here one more time because before the op gets thru
 	// txnBuffer its namespace is `collection.$cmd` instead of the real one
-	if o.isOpExcluded(&op) || !isOpAllowed(&op) ||
-		!o.isOpSelected(&op) || !o.isOpForCloning(&op) ||
-		isRoutingDocExcluded(&op, &o.sessUUID) {
+	if o.isOpExcluded(&op) || !isOpAllowed(&op) {
+		return nil
+	}
+
+	// Buffer chunk inserts before selection: their config.collections row may arrive later.
+	if o.isSelectiveConfigChunkOp(&op) {
+		buffered, err := o.catalogState.bufferPendingChunk(&op)
+		if err != nil {
+			return err
+		}
+		if buffered {
+			return nil
+		}
+	}
+
+	selected, err := o.isOpSelected(&op)
+	if err != nil {
+		return errors.Wrapf(err, "select oplog entry %q on %s at %v", op.Operation, op.Namespace, op.Timestamp)
+	}
+
+	catalogUUID := o.configCollectionWriteUUID(&op)
+	if !selected {
+		if catalogUUID != nil {
+			o.catalogState.excludeUUID(catalogUUID)
+		}
+		return nil
+	}
+
+	if !o.isOpForCloning(&op) || isRoutingDocExcluded(&op, &o.sessUUID) {
 		return nil
 	}
 
@@ -1086,7 +1105,7 @@ func (o *OplogRestore) handleNonTxnOp(op db.Oplog) error {
 		return err
 	}
 
-	op, err := o.filterUUIDs(op)
+	op, err = o.filterUUIDs(op)
 	if err != nil {
 		return errors.Wrap(err, "filtering UUIDs from oplog")
 	}
@@ -1286,6 +1305,11 @@ func (o *OplogRestore) handleNonTxnOp(op db.Oplog) error {
 
 	if rename {
 		o.indexCatalog.RenameCollection(renameFrom.DB, renameFrom.Collection, renameTo.DB, renameTo.Collection)
+	}
+
+	if catalogUUID != nil {
+		// The collection's catalog row is now in place. Replay its pending chunks.
+		return o.catalogState.selectUUID(catalogUUID, o.handleNonTxnOp)
 	}
 
 	return nil
