@@ -108,13 +108,17 @@ func (s *AgentStat) OK() (bool, []error) {
 }
 
 func (s *AgentStat) MongoVersion() version.MongoVersion {
+	vs := semver.Canonical("v" + s.MongoVer)
+	if vs == "" {
+		return version.MongoVersion{}
+	}
+
 	v := version.MongoVersion{
 		PSMDBVersion:  s.PerconaVer,
 		VersionString: s.MongoVer,
 	}
 
-	vs := semver.Canonical("v" + s.MongoVer)[1:]
-	vs = strings.SplitN(vs, "-", 2)[0]
+	vs = strings.SplitN(vs[1:], "-", 2)[0]
 	for _, a := range strings.Split(vs, ".")[:3] {
 		n, _ := strconv.Atoi(a)
 		v.Version = append(v.Version, n)

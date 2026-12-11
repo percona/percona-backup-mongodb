@@ -124,7 +124,10 @@ func collectTopoCheckErrors(
 			if ts.T-a.Heartbeat.T > maxReplicationLag {
 				errs = append(errs, errors.New("stale"))
 			}
-			if err := version.FeatureSupport(a.MongoVersion()).BackupType(type_); err != nil {
+			mongoVersion := a.MongoVersion()
+			if len(mongoVersion.Version) == 0 {
+				errs = append(errs, errors.New("unknown MongoDB version"))
+			} else if err := version.FeatureSupport(mongoVersion).BackupType(type_); err != nil {
 				errs = append(errs, errors.Wrap(err, "unsupported backup type"))
 			}
 
