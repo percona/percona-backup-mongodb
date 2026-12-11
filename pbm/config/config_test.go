@@ -883,6 +883,129 @@ restore:
 		assert.Equal(t, time.Hour, cfg.Restore.Timeouts.MongodShutdown())
 		assert.Equal(t, time.Hour, cfg.Restore.Clone().Timeouts.MongodShutdown())
 	})
+
+	t.Run("pbm config --set", func(t *testing.T) {
+		ctx := context.Background()
+		const key = "restore.timeouts.mongodShutdown"
+		const initSec uint32 = 600
+
+		tests := []struct {
+			name    string
+			val     string
+			wantErr string
+			wantSec uint32
+		}{
+			{name: "one", val: "1", wantSec: 1},
+			{name: "max uint32", val: "4294967295", wantSec: 4294967295},
+			{name: "negative", val: "-1", wantErr: "casting value"},
+			{name: "not a number", val: "abc", wantErr: "casting value"},
+			{name: "fraction", val: "1.5", wantErr: "casting value"},
+			{name: "duration", val: "30m", wantErr: "casting value"},
+			{name: "max uint32 + 1", val: "4294967296", wantErr: "casting value"},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				err := SetConfig(ctx, connClient, &Config{
+					Storage: StorageConf{Type: storage.Blackhole},
+					Restore: &RestoreConf{Timeouts: &RestoreTimeouts{MongodShutdownSec: initSec}},
+				})
+				if err != nil {
+					t.Fatalf("set initial config: %v", err)
+				}
+
+				err = SetConfigVar(ctx, connClient, key, tt.val)
+				want := tt.wantSec
+				if tt.wantErr != "" {
+					if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+						t.Fatalf("SetConfigVar(%q, %q): got err=%v, want it to contain %q", key, tt.val, err, tt.wantErr)
+					}
+					want = initSec // rejected value must not be saved
+				} else if err != nil {
+					t.Fatalf("SetConfigVar(%q, %q): %v", key, tt.val, err)
+				}
+
+				cfg, err := GetConfig(ctx, connClient)
+				if err != nil {
+					t.Fatalf("get config: %v", err)
+				}
+				if cfg.Restore == nil || cfg.Restore.Timeouts == nil {
+					t.Fatalf("restore.timeouts is not set in saved config")
+				}
+				if got := cfg.Restore.Timeouts.MongodShutdownSec; got != want {
+					t.Errorf("saved mongodShutdown: got=%d, want=%d", got, want)
+				}
+				wantDur := time.Duration(want) * time.Second
+				if got := cfg.Restore.Timeouts.MongodShutdown(); got != wantDur {
+					t.Errorf("MongodShutdown(): got=%v, want=%v", got, wantDur)
+				}
+			})
+		}
+
+		t.Run("key typo", func(t *testing.T) {
+			err := SetConfigVar(ctx, connClient, "restore.timeouts.mongodShutdwn", "60")
+			if err == nil || !strings.Contains(err.Error(), "invalid config key") {
+				t.Fatalf("got err=%v, want it to contain %q", err, "invalid config key")
+			}
+		})
+	})
+
+	t.Run("pbm config --file", func(t *testing.T) {
+		ctx := context.Background()
+
+		tests := []struct {
+			name    string
+			line    string
+			wantErr string
+			wantSec uint32
+		}{
+			{name: "negative", line: "mongodShutdown: -1", wantErr: "cannot unmarshal"},
+			{name: "not a number", line: "mongodShutdown: abc", wantErr: "cannot unmarshal"},
+			{name: "fraction is truncated", line: "mongodShutdown: 1.5", wantSec: 1},
+			{name: "duration", line: "mongodShutdown: 30m", wantErr: "cannot unmarshal"},
+			{name: "max uint32 + 1", line: "mongodShutdown: 4294967296", wantErr: "cannot unmarshal"},
+			{name: "key typo", line: "mongodShutdwn: 60", wantErr: "not found"},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				cfg, err := Parse(strings.NewReader(`
+storage:
+  type: blackhole
+restore:
+  timeouts:
+    ` + tt.line + `
+`))
+				if tt.wantErr != "" {
+					if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+						t.Fatalf("Parse(%q): got err=%v, want it to contain %q", tt.line, err, tt.wantErr)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("Parse(%q): %v", tt.line, err)
+				}
+
+				if err := SetConfig(ctx, connClient, cfg); err != nil {
+					t.Fatalf("set config: %v", err)
+				}
+				saved, err := GetConfig(ctx, connClient)
+				if err != nil {
+					t.Fatalf("get config: %v", err)
+				}
+				if saved.Restore == nil || saved.Restore.Timeouts == nil {
+					t.Fatalf("restore.timeouts is not set in saved config")
+				}
+				if got := saved.Restore.Timeouts.MongodShutdownSec; got != tt.wantSec {
+					t.Errorf("saved mongodShutdown: got=%d, want=%d", got, tt.wantSec)
+				}
+				wantDur := time.Duration(tt.wantSec) * time.Second
+				if got := saved.Restore.Timeouts.MongodShutdown(); got != wantDur {
+					t.Errorf("MongodShutdown(): got=%v, want=%v", got, wantDur)
+				}
+			})
+		}
+	})
 }
 
 func TestParseRestoreIndexCommitQuorum(t *testing.T) {
