@@ -422,6 +422,11 @@ func applyOplog(
 			stat.LeftUncommitted = len(uncomm)
 		}
 	}
+
+	// After the transactions committed on other shards: applying them can skip ops too.
+	if err := oplogRestore.MissingCollectionsErr(); err != nil {
+		return nil, errors.Wrap(err, "replay oplog")
+	}
 	log.Info("oplog replay finished on %v", lts)
 
 	return partial, nil

@@ -19,7 +19,10 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
-var mClient *mongo.Client
+var (
+	mClient *mongo.Client
+	mURI    string
+)
 
 func TestMain(m *testing.M) {
 	ctx := context.Background()
@@ -27,11 +30,11 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		log.Fatalf("error while creating mongo test container: %v", err)
 	}
-	connStr, err := mongodbContainer.ConnectionString(ctx)
+	mURI, err = mongodbContainer.ConnectionString(ctx)
 	if err != nil {
 		log.Fatalf("conn string error: %v", err)
 	}
-	mClient, err = mongo.Connect(options.Client().ApplyURI(connStr))
+	mClient, err = mongo.Connect(options.Client().ApplyURI(mURI))
 	if err != nil {
 		log.Fatalf("mongo client connect error: %v", err)
 	}
