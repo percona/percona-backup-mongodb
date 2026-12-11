@@ -90,6 +90,8 @@ syft scan "dir:$RPM_BUILD_ROOT/%{_bindir}" \
     -o "cyclonedx-json@1.6=$SBOM_PATH"
 # Overwrite syft's auto-generated metadata.component (type=file, opaque
 # bom-ref) with a proper application identity including an rpm PURL.
+# Also link the root to the top-level components in dependencies[]:
+# syft doesn't emit that entry and claircore (Red Hat scan) fails without it.
 SBOM_PURL="pkg:rpm/percona-backup-mongodb@%{version}"
 jq --arg purl "$SBOM_PURL" --arg ver "%{version}" '.metadata.component = {
     "bom-ref": $purl,
@@ -97,7 +99,11 @@ jq --arg purl "$SBOM_PURL" --arg ver "%{version}" '.metadata.component = {
     "name": "percona-backup-mongodb",
     "version": $ver,
     "purl": $purl
-}' "$SBOM_PATH" > "$SBOM_PATH.tmp" && mv "$SBOM_PATH.tmp" "$SBOM_PATH"
+}
+| ([.components[]?."bom-ref"]) as $all
+| ([.dependencies[]?.dependsOn[]?] | unique) as $child
+| .dependencies = ((.dependencies // []) + [{"ref": $purl, "dependsOn": ($all - $child)}])' \
+    "$SBOM_PATH" > "$SBOM_PATH.tmp" && mv "$SBOM_PATH.tmp" "$SBOM_PATH"
 test "$(jq '.components | length' $SBOM_PATH)" -ge 10 \
     || { echo "ERROR: RPM SBOM has too few components" >&2; exit 1; }
 
