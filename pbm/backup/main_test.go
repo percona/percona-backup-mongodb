@@ -30,6 +30,7 @@ type TestEnvironment struct {
 	Mongo      *mongodb.MongoDBContainer
 	Client     connect.Client
 	Brief      topo.NodeBrief
+	Version    version.MongoVersion
 	PbmStorage Storage
 }
 
@@ -73,8 +74,8 @@ func (tenv *TestEnvironment) StartMongo(ctx context.Context) error {
 		Me:        info.Me,
 		Sharded:   info.IsSharded(),
 		ConfigSvr: info.IsConfigSrv(),
-		Version:   mongoVersion,
 	}
+	tenv.Version = mongoVersion
 
 	return nil
 }
@@ -259,7 +260,7 @@ func insertTestBcpMeta(t *testing.T, env *TestEnvironment, stg Storage, b bcp) B
 		LastWriteTS:    bson.Timestamp{T: uint32(b.LWT.Unix())},
 		FirstWriteTS:   bson.Timestamp{T: uint32(firstWrite.Unix())},
 		PBMVersion:     version.Current().Version,
-		MongoVersion:   env.Brief.Version.String(),
+		MongoVersion:   env.Version.String(),
 		Nomination:     []BackupRsNomination{},
 		BalancerStatus: topo.BalancerModeOff,
 		Hb:             bson.Timestamp{T: uint32(b.LWT.Unix())},

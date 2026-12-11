@@ -566,7 +566,7 @@ func oplogTimestamp(ctx context.Context, coll *mongo.Collection, sort int) (bson
 }
 
 func (b *Backup) checkForTimeseries(ctx context.Context, nss []string) error {
-	if !b.brief.Version.IsShardedTimeseriesSupported() || !b.brief.Sharded {
+	if !b.mongoVersion.IsShardedTimeseriesSupported() || !b.brief.Sharded {
 		return nil
 	}
 

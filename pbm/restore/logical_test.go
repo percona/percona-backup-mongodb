@@ -20,6 +20,7 @@ import (
 	"github.com/percona/percona-backup-mongodb/pbm/snapshot"
 	"github.com/percona/percona-backup-mongodb/pbm/storage"
 	"github.com/percona/percona-backup-mongodb/pbm/topo"
+	"github.com/percona/percona-backup-mongodb/pbm/version"
 )
 
 func TestResolveNamespace(t *testing.T) {
@@ -926,7 +927,7 @@ func createCleanupRestoreTest(t *testing.T, setName string) (*Restore, *mockMDB)
 			SetName: setName,
 			Sharded: true,
 		},
-		nil, nil, 1, 1, config.DefaultRestoreIndexCommitQuorum)
+		version.MongoVersion{}, nil, nil, 1, 1, config.DefaultRestoreIndexCommitQuorum)
 	restore.log = pbmlog.DiscardEvent
 	restore.nodeInfo = &topo.NodeInfo{
 		SetName:           setName,

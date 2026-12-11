@@ -60,11 +60,6 @@ func newAgent(
 		return nil, errors.Wrap(err, "get node info")
 	}
 
-	mongoVersion, err := version.GetMongoVersion(ctx, nodeConn)
-	if err != nil {
-		return nil, errors.Wrap(err, "get mongo version")
-	}
-
 	a := &Agent{
 		leadConn: leadConn,
 		closeCMD: make(chan struct{}),
@@ -75,7 +70,6 @@ func newAgent(
 			Me:        info.Me,
 			Sharded:   info.IsSharded(),
 			ConfigSvr: info.IsConfigSrv(),
-			Version:   mongoVersion,
 		},
 		numParallelColls: numParallelColls,
 	}
@@ -113,12 +107,19 @@ func (a *Agent) CanStart(ctx context.Context) error {
 }
 
 func (a *Agent) showIncompatibilityWarning(ctx context.Context) {
-	if err := version.FeatureSupport(a.brief.Version).PBMSupport(); err != nil {
+	mongoVersion, err := version.GetMongoVersion(ctx, a.nodeConn)
+	if err != nil {
+		log.FromContext(ctx).
+			Error("", "", "", bson.Timestamp{}, "get mongo version: %v", err)
+		return
+	}
+
+	if err := version.FeatureSupport(mongoVersion).PBMSupport(); err != nil {
 		log.FromContext(ctx).
 			Warning("", "", "", bson.Timestamp{}, "WARNING: %v", err)
 	}
 
-	if a.brief.Sharded && a.brief.Version.IsShardedTimeseriesSupported() {
+	if a.brief.Sharded && mongoVersion.IsShardedTimeseriesSupported() {
 		tss, err := topo.ListShardedTimeseries(ctx, a.leadConn)
 		if err != nil {
 			log.FromContext(ctx).
@@ -132,7 +133,7 @@ func (a *Agent) showIncompatibilityWarning(ctx context.Context) {
 		}
 	}
 
-	if a.brief.Sharded && a.brief.Version.IsConfigShardSupported() {
+	if a.brief.Sharded && mongoVersion.IsConfigShardSupported() {
 		hasConfigShard, err := topo.HasConfigShard(ctx, a.leadConn)
 		if err != nil {
 			log.FromContext(ctx).

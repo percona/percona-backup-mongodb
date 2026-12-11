@@ -28,7 +28,7 @@ type Backup struct {
 	nodeConn            *mongo.Client
 	brief               topo.NodeBrief
 	config              *config.Config
-	mongoVersion        string
+	mongoVersion        version.MongoVersion
 	typ                 defs.BackupType
 	incrBase            bool
 	timeouts            *config.BackupTimeouts
@@ -79,7 +79,7 @@ func (b *Backup) SetConfig(cfg *config.Config) {
 	b.config = cfg
 }
 
-func (b *Backup) SetMongoVersion(v string) {
+func (b *Backup) SetMongoVersion(v version.MongoVersion) {
 	b.mongoVersion = v
 }
 
@@ -148,7 +148,7 @@ func (b *Backup) Init(
 		// the driver (mongo?) sets TS to the current wall clock if TS was 0, so have to init with 1
 		FirstWriteTS:   bson.Timestamp{T: 1, I: 1},
 		PBMVersion:     version.Current().Version,
-		MongoVersion:   b.mongoVersion,
+		MongoVersion:   b.mongoVersion.VersionString,
 		Nomination:     []BackupRsNomination{},
 		BalancerStatus: balancer,
 		Hb:             ts,
@@ -200,7 +200,7 @@ func (b *Backup) Run(ctx context.Context, bcp *ctrl.BackupCmd, opid ctrl.OPID, l
 		Name:         inf.SetName,
 		Node:         inf.Me,
 		PBMVersion:   version.Current().Version,
-		MongoVersion: b.mongoVersion,
+		MongoVersion: b.mongoVersion.VersionString,
 		StartTS:      time.Now().UTC().Unix(),
 		Status:       defs.StatusRunning,
 		Conditions:   []Condition{},
