@@ -11,7 +11,6 @@ import (
 	"github.com/percona/percona-backup-mongodb/pbm/defs"
 	"github.com/percona/percona-backup-mongodb/pbm/errors"
 	"github.com/percona/percona-backup-mongodb/pbm/log"
-	"github.com/percona/percona-backup-mongodb/pbm/version"
 )
 
 // ReplsetRole is a replicaset role in sharded cluster
@@ -64,7 +63,6 @@ type NodeBrief struct {
 	Me        string
 	Sharded   bool
 	ConfigSvr bool
-	Version   version.MongoVersion
 }
 
 // NodeInfo represents the mongo's node info

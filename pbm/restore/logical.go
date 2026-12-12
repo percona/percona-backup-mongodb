@@ -77,6 +77,7 @@ type Restore struct {
 	log  log.LogEvent
 	opid string
 
+	mongoVersion version.MongoVersion
 	indexCatalog *idx.Catalog
 
 	db mDBCl
@@ -119,6 +120,7 @@ func New(
 	leadConn connect.Client,
 	nodeConn *mongo.Client,
 	brief topo.NodeBrief,
+	mongoVersion version.MongoVersion,
 	cfg *config.Config,
 	rsMap map[string]string,
 	numParallelColls,
@@ -141,7 +143,8 @@ func New(
 		numParallelColls:          numParallelColls,
 		numInsertionWorkersPerCol: numInsertionWorkersPerCol,
 		indexCommitQuorum:         indexCommitQuorum,
-		indexCatalog:              idx.NewCatalog(&brief.Version),
+		mongoVersion:              mongoVersion,
+		indexCatalog:              idx.NewCatalog(&mongoVersion),
 	}
 }
 
@@ -1334,7 +1337,7 @@ func (r *Restore) checkForCompatibility(
 	}
 
 	isConfigShard := false
-	if r.brief.ConfigSvr && r.brief.Version.IsConfigShardSupported() {
+	if r.brief.ConfigSvr && r.mongoVersion.IsConfigShardSupported() {
 		var err error
 		isConfigShard, err = topo.HasConfigShard(ctx, r.leadConn)
 		if err != nil {

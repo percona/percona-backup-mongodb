@@ -11,6 +11,7 @@ import (
 	"github.com/percona/percona-backup-mongodb/pbm/log"
 	"github.com/percona/percona-backup-mongodb/pbm/restore"
 	"github.com/percona/percona-backup-mongodb/pbm/topo"
+	"github.com/percona/percona-backup-mongodb/pbm/version"
 )
 
 // OplogReplay replays oplog between r.Start and r.End timestamps (wall time in UTC tz)
@@ -78,8 +79,16 @@ func (a *Agent) OplogReplay(ctx context.Context, r *ctrl.ReplayCmd, opID ctrl.OP
 		return
 	}
 
+	mongoVersion, err := version.GetMongoVersion(ctx, a.nodeConn)
+	if err != nil {
+		l.Error("get mongo version: %v", err)
+		return
+	}
+
 	l.Info("oplog replay started")
-	rr := restore.New(a.leadConn, a.nodeConn, a.brief, cfg, r.RSMap, 0, 1, cfg.Restore.GetIndexCommitQuorum())
+	rr := restore.New(
+		a.leadConn, a.nodeConn, a.brief, mongoVersion, cfg, r.RSMap, 0, 1, cfg.Restore.GetIndexCommitQuorum(),
+	)
 	err = rr.ReplayOplog(ctx, r, opID, l)
 	if err != nil {
 		if errors.Is(err, restore.ErrNoDataForShard) {

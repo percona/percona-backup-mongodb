@@ -16,6 +16,7 @@ import (
 	"github.com/percona/percona-backup-mongodb/pbm/log"
 	"github.com/percona/percona-backup-mongodb/pbm/restore"
 	"github.com/percona/percona-backup-mongodb/pbm/topo"
+	"github.com/percona/percona-backup-mongodb/pbm/version"
 )
 
 const (
@@ -154,10 +155,17 @@ func (a *Agent) Restore(ctx context.Context, r *ctrl.RestoreCmd, opid ctrl.OPID,
 			return
 		}
 
+		mongoVersion, versionErr := version.GetMongoVersion(ctx, a.nodeConn)
+		if versionErr != nil {
+			l.Error("get mongo version: %v", versionErr)
+			return
+		}
+
 		rr := restore.New(
 			a.leadConn,
 			a.nodeConn,
 			a.brief,
+			mongoVersion,
 			cfg,
 			r.RSMap,
 			numParallelColls,
