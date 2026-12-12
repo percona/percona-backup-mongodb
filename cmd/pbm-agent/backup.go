@@ -94,6 +94,12 @@ func (a *Agent) Backup(ctx context.Context, cmd *ctrl.BackupCmd, opid ctrl.OPID,
 		}
 	}
 
+	mongoVersion, err := version.GetMongoVersion(ctx, a.nodeConn)
+	if err != nil {
+		l.Error("get mongo version: %v", err)
+		return
+	}
+
 	if cmd.Type == defs.LogicalBackup && cmd.Profile == "" {
 		// For backups to the main storage,
 		// wake up the slicer to not wait for the tick.
@@ -126,7 +132,7 @@ func (a *Agent) Backup(ctx context.Context, cmd *ctrl.BackupCmd, opid ctrl.OPID,
 	}
 
 	bcp.SetConfig(cfg)
-	bcp.SetMongoVersion(a.brief.Version.VersionString)
+	bcp.SetMongoVersion(mongoVersion)
 	bcp.SetSlicerInterval(cfg.BackupSlicerInterval())
 	bcp.SetTimeouts(cfg.Backup.Timeouts)
 	if cmd.NumParallelFiles != nil {

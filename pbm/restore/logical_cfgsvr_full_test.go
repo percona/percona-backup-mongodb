@@ -19,6 +19,7 @@ import (
 	"github.com/percona/percona-backup-mongodb/pbm/storage"
 	"github.com/percona/percona-backup-mongodb/pbm/topo"
 	"github.com/percona/percona-backup-mongodb/pbm/util"
+	"github.com/percona/percona-backup-mongodb/pbm/version"
 )
 
 const configSystemSessionsUUID = "92e8635902a743a09cf410d4a2a4a576"
@@ -456,7 +457,8 @@ func getNumOfMappedChunksDocs(t *testing.T) int64 {
 }
 
 func newConfigDatabasesTestObj(t *testing.T, numOfDocs int64) (*Restore, *backup.BackupMeta, util.RSMapFunc) {
-	r := New(leadConn, nil, topo.NodeBrief{}, nil, nil, 1, 1, config.DefaultRestoreIndexCommitQuorum)
+	r := New(leadConn, nil, topo.NodeBrief{}, version.MongoVersion{},
+		nil, nil, 1, 1, config.DefaultRestoreIndexCommitQuorum)
 	r.log = pbmlog.DiscardEvent
 	// create backup data on the storage
 	r.bcpStg = newTestStorage(createConfigDatabasesDocs(t, numOfDocs))
@@ -476,7 +478,8 @@ func newConfigCollectionsTestObj(
 	numOfDocs int64,
 	addSession bool,
 ) (*Restore, *backup.BackupMeta, util.RSMapFunc) {
-	r := New(leadConn, nil, topo.NodeBrief{}, nil, nil, 1, 1, config.DefaultRestoreIndexCommitQuorum)
+	r := New(leadConn, nil, topo.NodeBrief{}, version.MongoVersion{},
+		nil, nil, 1, 1, config.DefaultRestoreIndexCommitQuorum)
 	r.log = pbmlog.DiscardEvent
 	r.bcpStg = newTestStorage(createConfigCollectionsDocs(t, numOfDocs, addSession))
 
@@ -496,7 +499,8 @@ func newConfigChunksTestObj(
 	addSessionChunk bool,
 	sysSessUUID string,
 ) (*Restore, *backup.BackupMeta, util.RSMapFunc) {
-	r := New(leadConn, nil, topo.NodeBrief{}, nil, nil, 1, 1, config.DefaultRestoreIndexCommitQuorum)
+	r := New(leadConn, nil, topo.NodeBrief{}, version.MongoVersion{},
+		nil, nil, 1, 1, config.DefaultRestoreIndexCommitQuorum)
 	r.log = pbmlog.DiscardEvent
 	r.bcpStg = newTestStorage(createConfigChunksDocs(t, numOfDocs, addSessionChunk, sysSessUUID))
 
