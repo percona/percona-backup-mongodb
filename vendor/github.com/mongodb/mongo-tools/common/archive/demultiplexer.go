@@ -154,6 +154,10 @@ func (demux *Demultiplexer) HeaderBSON(buf []byte) error {
 		return nil
 	}
 
+	if _, exists := demux.NamespaceStatus[demux.currentNamespace]; !exists {
+		return newError("namespace not declared in archive prelude: " + demux.currentNamespace)
+	}
+
 	if _, ok := demux.outs[demux.currentNamespace]; !ok {
 		if demux.NamespaceStatus[demux.currentNamespace] != NamespaceUnopened {
 			return newError("namespace header for already opened namespace")
@@ -175,13 +179,19 @@ func (demux *Demultiplexer) HeaderBSON(buf []byte) error {
 		}
 	}
 	if colHeader.EOF {
-		if rcr, ok := demux.outs[demux.currentNamespace].(*RegularCollectionReceiver); ok {
+		out, ok := demux.outs[demux.currentNamespace]
+		if !ok {
+			return newError(
+				"EOF header for namespace with no demux consumer " + demux.currentNamespace,
+			)
+		}
+		if rcr, ok := out.(*RegularCollectionReceiver); ok {
 			rcr.err = io.EOF
 		}
-		demux.outs[demux.currentNamespace].End()
+		out.End()
 		demux.NamespaceStatus[demux.currentNamespace] = NamespaceClosed
 		length := demux.lengths[demux.currentNamespace]
-		crc, ok := demux.outs[demux.currentNamespace].Sum64()
+		crc, ok := out.Sum64()
 		if ok {
 			if crc != colHeader.CRC {
 				return fmt.Errorf("CRC mismatch for namespace %#q, %v!=%v",
@@ -282,7 +292,7 @@ func (demux *Demultiplexer) Open(ns string, out DemuxOut) {
 
 // RegularCollectionReceiver implements the intents.file interface.
 type RegularCollectionReceiver struct {
-	pos              int64 // updated atomically, aligned at the beginning of the struct
+	pos              atomic.Int64
 	readLenChan      chan int
 	readBufChan      chan []byte
 	Intent           *intents.Intent
@@ -311,7 +321,7 @@ func (receiver *RegularCollectionReceiver) Read(r []byte) (int, error) {
 		} else {
 			receiver.partialReadBuf = receiver.partialReadBuf[copyLen:]
 		}
-		atomic.AddInt64(&receiver.pos, int64(copyLen))
+		receiver.pos.Add(int64(copyLen))
 		return copyLen, nil
 	}
 	// Since we're the "reader" here, not the "writer" we need to start with a read, in case the chan is closed
@@ -335,7 +345,7 @@ func (receiver *RegularCollectionReceiver) Read(r []byte) (int, error) {
 		receiver.hash.Write(receiver.partialReadBuf)
 		copy(r, receiver.partialReadBuf)
 		receiver.partialReadBuf = receiver.partialReadBuf[rLen:]
-		atomic.AddInt64(&receiver.pos, int64(rLen))
+		receiver.pos.Add(int64(rLen))
 		return rLen, nil
 	}
 	// Send the read buff to the BodyBSON ParserConsumer to fill
@@ -343,12 +353,12 @@ func (receiver *RegularCollectionReceiver) Read(r []byte) (int, error) {
 	// Receiver the wLen of data written
 	wLen = <-receiver.readLenChan
 	receiver.hash.Write(r[:wLen])
-	atomic.AddInt64(&receiver.pos, int64(wLen))
+	receiver.pos.Add(int64(wLen))
 	return wLen, nil
 }
 
 func (receiver *RegularCollectionReceiver) Pos() int64 {
-	return atomic.LoadInt64(&receiver.pos)
+	return receiver.pos.Load()
 }
 
 // Open is part of the intents.file interface.  It creates the chan's in the
@@ -428,7 +438,7 @@ func (receiver *RegularCollectionReceiver) End() {
 
 // SpecialCollectionCache implements both DemuxOut as well as intents.file.
 type SpecialCollectionCache struct {
-	pos    int64 // updated atomically, aligned at the beginning of the struct
+	pos    atomic.Int64
 	Intent *intents.Intent
 	Demux  *Demultiplexer
 	buf    bytes.Buffer
@@ -464,12 +474,12 @@ func (cache *SpecialCollectionCache) End() {
 
 func (cache *SpecialCollectionCache) Read(p []byte) (int, error) {
 	n, err := cache.buf.Read(p)
-	atomic.AddInt64(&cache.pos, int64(n))
+	cache.pos.Add(int64(n))
 	return n, err
 }
 
 func (cache *SpecialCollectionCache) Pos() int64 {
-	return atomic.LoadInt64(&cache.pos)
+	return cache.pos.Load()
 }
 
 func (cache *SpecialCollectionCache) Write(b []byte) (int, error) {
