@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"time"
 
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 	"gopkg.in/yaml.v2"
@@ -185,6 +186,9 @@ func (s *StorageConf) Region() string {
 	return region
 }
 
+// DefaultMongodShutdownTimeout is the default time to wait for mongod to shut down during physical/external restore.
+const DefaultMongodShutdownTimeout = 30 * time.Minute
+
 // RestoreConf is config options for the restore
 //
 //nolint:lll
@@ -213,6 +217,19 @@ type RestoreConf struct {
 
 	FallbackEnabled *bool `bson:"fallbackEnabled,omitempty" json:"fallbackEnabled,omitempty" yaml:"fallbackEnabled,omitempty"`
 	AllowPartlyDone *bool `bson:"allowPartlyDone,omitempty" json:"allowPartlyDone,omitempty" yaml:"allowPartlyDone,omitempty"`
+
+	// MongodShutdownSec is timeout to wait for mongod to shut down.
+	// 0 means default timeout, which is 30 minutes .
+	MongodShutdownSec uint32 `bson:"mongodShutdown,omitempty" json:"mongodShutdown,omitempty" yaml:"mongodShutdown,omitempty"`
+}
+
+// MongodShutdown returns timeout duration for waiting for mongod to shut down during physical/external restore.
+func (r *RestoreConf) MongodShutdown() time.Duration {
+	if r == nil || r.MongodShutdownSec == 0 {
+		return DefaultMongodShutdownTimeout
+	}
+
+	return time.Duration(r.MongodShutdownSec) * time.Second
 }
 
 //nolint:lll
