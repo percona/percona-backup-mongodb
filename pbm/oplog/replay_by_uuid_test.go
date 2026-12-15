@@ -107,7 +107,7 @@ func TestReplayOpsByUUID(t *testing.T) {
 			createIndex("ren_old", uuid, "x"), rename("ren_old", uuid, "ren_new"), insert("ren_new", uuid, 3))
 		require.NoError(t, err)
 		requireDocs(t, database.Collection("ren_new"), 3)
-		require.Empty(t, r.missingColls)
+		require.Empty(t, r.uuidColls.missing)
 		requireIndexes(t, r, "ren_new", "email_1", "x_1")
 		requireIndexes(t, r, "ren_old")
 	})
@@ -215,7 +215,7 @@ func TestReplayOpsByUUID(t *testing.T) {
 			remove("gone", gone, 1), drop("gone", gone))
 		require.NoError(t, err)
 		requireDocs(t, database.Collection("kept"), 1)
-		require.Equal(t, 3, r.missingColls[string(gone.Data)].skipped)
+		require.Equal(t, 3, r.uuidColls.missing[string(gone.Data)].skipped)
 	})
 
 	t.Run("replaced by a rename later", func(t *testing.T) {
@@ -257,7 +257,7 @@ func TestReplayOpsByUUID(t *testing.T) {
 		})
 
 		require.ErrorContains(t, replay(t, r, batch), dbName+".nested (UUID "+uuidString(gone.Data)+")")
-		mc := r.missingColls[string(gone.Data)]
+		mc := r.uuidColls.missing[string(gone.Data)]
 		require.Equal(t, 2, mc.skipped)
 		require.Equal(t, batch.Timestamp, mc.firstTS, "the applyOps entry's timestamp")
 	})
@@ -288,7 +288,7 @@ func TestReplayOpsByUUID(t *testing.T) {
 		_, _, err = r.HandleUncommittedTxn(commits)
 		require.NoError(t, err)
 		require.ErrorContains(t, r.MissingCollectionsErr(), dbName+".txn (UUID "+uuidString(gone.Data)+")")
-		require.Equal(t, commitTS, r.missingColls[string(gone.Data)].firstTS, "the commit's timestamp")
+		require.Equal(t, commitTS, r.uuidColls.missing[string(gone.Data)].firstTS, "the commit's timestamp")
 	})
 
 	t.Run("selective restore sees a filtered rename", func(t *testing.T) {
@@ -351,8 +351,8 @@ func TestReplayOpsByUUID(t *testing.T) {
 		r := newOplogRestoreTest(&failingApplyMDB{mDBCl: newMDB(mClient), applyErr: applyErr})
 
 		require.ErrorIs(t, r.handleNonTxnOp(insert("kept3", kept, 1)), applyErr)
-		require.Empty(t, r.missingColls)
-		require.Empty(t, r.renamedColls)
+		require.Empty(t, r.uuidColls.missing)
+		require.Empty(t, r.uuidColls.renamed)
 	})
 
 	t.Run("lookup failure is returned", func(t *testing.T) {

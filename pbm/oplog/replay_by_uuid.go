@@ -50,9 +50,31 @@ func isDocOpWithUUID(op *db.Oplog) bool {
 	return op.UI != nil && (op.Operation == "i" || op.Operation == "u" || op.Operation == "d")
 }
 
-// renamedKey identifies ops by the namespace they carry and their UUID.
-func renamedKey(op *db.Oplog) string {
-	return op.Namespace + "\x00" + string(op.UI.Data)
+// uuidColls holds, by collection UUID, what replay found out about document
+// ops that failed under the namespace they carry. Like collectionUUIDFilter,
+// its maps are keyed by the raw UUID.
+type uuidColls struct {
+	// renamed holds the collection's current namespace, or "" if the restore
+	// doesn't include it. Until replay renames the collection, its ops carry
+	// one namespace, the older one; after that, they carry the new name.
+	renamed map[string]string
+	// missing holds the collections whose ops are skipped because no
+	// collection has their UUID.
+	missing map[string]*missingColl
+}
+
+func (c *uuidColls) setRenamed(uuid []byte, ns string) {
+	if c.renamed == nil {
+		c.renamed = make(map[string]string)
+	}
+	c.renamed[string(uuid)] = ns
+}
+
+func (c *uuidColls) addMissing(uuid []byte, mc *missingColl) {
+	if c.missing == nil {
+		c.missing = make(map[string]*missingColl)
+	}
+	c.missing[string(uuid)] = mc
 }
 
 // resolveKnownColl prepares a document op whose UUID was already looked up:
@@ -62,11 +84,11 @@ func (o *OplogRestore) resolveKnownColl(op *db.Oplog) bool {
 	if !isDocOpWithUUID(op) {
 		return false
 	}
-	if mc, ok := o.missingColls[string(op.UI.Data)]; ok {
+	if mc, ok := o.uuidColls.missing[string(op.UI.Data)]; ok {
 		mc.skipped++
 		return true
 	}
-	if ns, ok := o.renamedColls[renamedKey(op)]; ok {
+	if ns, ok := o.uuidColls.renamed[string(op.UI.Data)]; ok {
 		if ns == "" {
 			return true // the collection's later name isn't restored
 		}
@@ -113,9 +135,6 @@ func (o *OplogRestore) handleFailedDocOp(op db.Oplog, applyErr error) (bool, err
 	}
 
 	ns := dbName + "." + name
-	if o.renamedColls == nil {
-		o.renamedColls = make(map[string]string)
-	}
 	restored, err := o.isNSRestored(ns)
 	if err != nil {
 		return false, err
@@ -123,12 +142,12 @@ func (o *OplogRestore) handleFailedDocOp(op db.Oplog, applyErr error) (bool, err
 	if !restored {
 		// For example, a selective restore of the old name. The collection with
 		// the later name can be live in the target: leave it alone.
-		o.renamedColls[renamedKey(&op)] = ""
+		o.uuidColls.setRenamed(op.UI.Data, "")
 		o.log.Info("skipping ops on %s (UUID %s): the backup has the collection as %s, which isn't restored",
 			op.Namespace, uuidString(op.UI.Data), ns)
 		return true, nil
 	}
-	o.renamedColls[renamedKey(&op)] = ns
+	o.uuidColls.setRenamed(op.UI.Data, ns)
 	o.log.Info("applying ops on %s (UUID %s) to %s, its later name in the backup",
 		op.Namespace, uuidString(op.UI.Data), ns)
 
@@ -147,10 +166,7 @@ func (o *OplogRestore) addMissingColl(op db.Oplog, applyErr error) {
 		err:     applyErr,
 		skipped: 1,
 	}
-	if o.missingColls == nil {
-		o.missingColls = make(map[string]*missingColl)
-	}
-	o.missingColls[string(op.UI.Data)] = mc
+	o.uuidColls.addMissing(op.UI.Data, mc)
 	o.log.Info("skipping ops on %s (UUID %s) from %v: no collection has this UUID, "+
 		"so it must be dropped later in the oplog", mc.ns, mc.uuid, mc.firstTS)
 }
@@ -159,20 +175,21 @@ func (o *OplogRestore) addMissingColl(op db.Oplog, applyErr error) {
 // one, replaces one as the target of a rename, renames one to a collection that
 // the restore doesn't include, or drops their database.
 func (o *OplogRestore) markMissingCollRemoved(op db.Oplog) error {
-	if len(o.missingColls) == 0 || op.Operation != "c" || len(op.Object) == 0 {
+	missing := o.uuidColls.missing
+	if len(missing) == 0 || op.Operation != "c" || len(op.Object) == 0 {
 		return nil
 	}
 
 	switch op.Object[0].Key {
 	case "drop":
 		if op.UI != nil {
-			o.markRemoved(o.missingColls[string(op.UI.Data)])
+			o.markRemoved(missing[string(op.UI.Data)])
 		}
 	case "renameCollection":
 		// dropTarget holds the UUID of the replaced target.
 		v, err := bsonutil.FindValueByKey("dropTarget", &op.Object)
 		if uuid, ok := v.(bson.Binary); err == nil && ok {
-			o.markRemoved(o.missingColls[string(uuid.Data)])
+			o.markRemoved(missing[string(uuid.Data)])
 		}
 		// A selective restore of the old name: the backup has the collection, if
 		// at all, under the new name, which isn't restored.
@@ -184,14 +201,14 @@ func (o *OplogRestore) markMissingCollRemoved(op db.Oplog) error {
 					return err
 				}
 				if !restored {
-					o.markRemoved(o.missingColls[string(op.UI.Data)])
+					o.markRemoved(missing[string(op.UI.Data)])
 				}
 			}
 		}
 	case "dropDatabase":
 		// The oplog has a drop for each collection first. This doesn't rely on it.
 		dbName, _, _ := strings.Cut(op.Namespace, ".")
-		for _, mc := range o.missingColls {
+		for _, mc := range missing {
 			if collDB, _, _ := strings.Cut(mc.ns, "."); collDB == dbName {
 				o.markRemoved(mc)
 			}
@@ -208,21 +225,15 @@ func (o *OplogRestore) markRemoved(mc *missingColl) {
 	o.log.Info("%s (UUID %s) is removed at %v: skipped %d ops on it", mc.ns, mc.uuid, o.entryTS, mc.skipped)
 }
 
-// forgetRenamedColl drops the current namespaces recorded for the collection
-// that op renames. They're for ops before the rename, and later ops carry the
-// new name. If the collection is renamed again, for example back to the old
-// name, they would send every later op to a stale name first.
+// forgetRenamedColl drops the current namespace recorded for the collection
+// that op renames. It's for ops before the rename, and later ops carry the new
+// name. If the collection is renamed again, for example back to the old name,
+// it would send every later op to a stale name first.
 func (o *OplogRestore) forgetRenamedColl(op *db.Oplog) {
-	if len(o.renamedColls) == 0 || op.Operation != "c" || op.UI == nil ||
-		len(op.Object) == 0 || op.Object[0].Key != "renameCollection" {
+	if op.Operation != "c" || op.UI == nil || len(op.Object) == 0 || op.Object[0].Key != "renameCollection" {
 		return
 	}
-	suffix := "\x00" + string(op.UI.Data)
-	for key := range o.renamedColls {
-		if strings.HasSuffix(key, suffix) {
-			delete(o.renamedColls, key)
-		}
-	}
+	delete(o.uuidColls.renamed, string(op.UI.Data))
 }
 
 // renameSource returns the collection that applying a rename op renames, which
@@ -310,7 +321,7 @@ func (o *OplogRestore) dropsFromCatalog(op *db.Oplog, dbName, collName string) (
 // and after HandleUncommittedTxn, which can skip ops too.
 func (o *OplogRestore) MissingCollectionsErr() error {
 	var first *missingColl
-	for _, mc := range o.missingColls {
+	for _, mc := range o.uuidColls.missing {
 		if !mc.removed && (first == nil || mc.firstTS.Before(first.firstTS)) {
 			first = mc
 		}

@@ -185,16 +185,12 @@ type OplogRestore struct {
 	cloneNS  cloneNS
 	sessUUID string
 
-	// See replay_by_uuid.go. missingColls holds, by UUID, the collections whose
-	// document ops are skipped because no collection has the UUID. renamedColls
-	// maps an op's namespace and UUID to the collection's current namespace, or
-	// to "" if the restore doesn't include that namespace, until the collection
-	// is renamed.
-	// entryTS is the timestamp of the oplog entry being replayed, which ops
-	// nested in an applyOps entry or a transaction don't have themselves.
-	missingColls map[string]*missingColl
-	renamedColls map[string]string
-	entryTS      bson.Timestamp
+	// See replay_by_uuid.go. uuidColls holds what replay found out about
+	// document ops that failed under the namespace they carry. entryTS is the
+	// timestamp of the oplog entry being replayed, which ops nested in an
+	// applyOps entry or a transaction don't have themselves.
+	uuidColls uuidColls
+	entryTS   bson.Timestamp
 
 	usersAndRoles bool
 	log           log.LogEvent
