@@ -221,14 +221,14 @@ func resyncOplogRange(
 		return errors.Wrapf(err, "clean up %s", defs.PITRChunksCollection)
 	}
 
-	chunkFiles, stg, err := listResyncFiles(stg, defs.PITRfsPrefix, "")
+	chunkFiles, stg, err := listChunks(stg)
 	if err != nil {
 		return errors.Wrap(err, "get list of pitr chunks")
 	}
 
-	var chunks []any
+	chunks := make([]any, 0, len(chunkFiles))
 	for _, file := range chunkFiles {
-		info, err := stg.FileStat(defs.PITRfsPrefix + "/" + file.Name)
+		info, err := statChunk(stg, file)
 		if err != nil {
 			l.Warning("skip pitr chunk %s/%s because of %v", defs.PITRfsPrefix, file.Name, err)
 			continue
@@ -292,6 +292,28 @@ func resyncPhysicalRestores(
 	}
 
 	return nil
+}
+
+func statChunk(stg storage.Storage, file storage.FileInfo) (storage.FileInfo, error) {
+	if file.NeedsStat {
+		return stg.FileStat(defs.PITRfsPrefix + "/" + file.Name)
+	}
+	if file.Size == 0 {
+		return file, storage.ErrEmpty
+	}
+	return file, nil
+}
+
+func listChunks(stg storage.Storage) ([]storage.FileInfo, storage.Storage, error) {
+	if split, ok := stg.(*storage.SplitMergeMiddleware); ok {
+		return split.ListForScan(defs.PITRfsPrefix)
+	}
+
+	files, err := stg.List(defs.PITRfsPrefix, "")
+	for i := range files {
+		files[i].NeedsStat = true
+	}
+	return files, stg, err
 }
 
 func listResyncFiles(stg storage.Storage, prefix, suffix string) ([]storage.FileInfo, storage.Storage, error) {

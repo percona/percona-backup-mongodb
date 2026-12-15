@@ -137,19 +137,20 @@ func TestResyncUsesListedSizesForSplitChunks(t *testing.T) {
 			}
 			stg := storage.NewSplitMergeMW(raw, 1)
 
-			files, listed, err := listResyncFiles(stg, defs.PITRfsPrefix, "")
+			files, listed, err := listChunks(stg)
 			require.NoError(t, err)
 			require.Len(t, files, 3)
-			info, err := listed.FileStat(name)
+			info, err := statChunk(listed, files[0])
 			require.NoError(t, err)
 			require.Equal(t, storage.GiB+20, info.Size)
-			_, err = listed.FileStat(name + "-orphan")
+			_, err = statChunk(listed, files[1])
 			require.ErrorIs(t, err, storage.ErrNotExist)
-			for _, key := range []string{outside, unknown} {
-				info, err = listed.FileStat(key)
-				require.NoError(t, err)
-				require.Equal(t, raw.liveStats[key], info)
-			}
+			info, err = statChunk(listed, files[2])
+			require.NoError(t, err)
+			require.Equal(t, raw.liveStats[unknown], info)
+			info, err = listed.FileStat(outside)
+			require.NoError(t, err)
+			require.Equal(t, raw.liveStats[outside], info)
 			require.Equal(t, 1, raw.lists)
 		})
 	}
@@ -174,4 +175,54 @@ func TestResyncReadsRestoreMetadataFromS3Listing(t *testing.T) {
 	require.Equal(t, name, restores[0].Name)
 	require.Equal(t, defs.StatusDone, restores[0].Status)
 	require.Equal(t, 2, raw.lists)
+}
+
+func TestChunkScanReusesOrdinarySizes(t *testing.T) {
+	const prefix = defs.PITRfsPrefix + "/"
+	raw := &resyncTestStorage{
+		objects: []storage.FileInfo{
+			{Name: prefix + "rs/normal", Size: 10},
+			{Name: prefix + "rs/empty"},
+			{Name: prefix + "rs/split.pbmpart.2", Size: 42},
+			{Name: prefix + "rs/split", Size: storage.GiB},
+		},
+		liveStats: map[string]storage.FileInfo{prefix + "rs/split.pbmpart.1": {}},
+	}
+	files, listed, err := listChunks(storage.NewSplitMergeMW(raw, 1))
+	require.NoError(t, err)
+	require.Len(t, files, 3)
+	_, err = statChunk(listed, files[0])
+	require.ErrorIs(t, err, storage.ErrEmpty)
+	info, err := statChunk(listed, files[1])
+	require.NoError(t, err)
+	require.EqualValues(t, 10, info.Size)
+	// A gap ends the chain even when later parts appeared in the listing.
+	info, err = statChunk(listed, files[2])
+	require.NoError(t, err)
+	require.Equal(t, storage.GiB, info.Size)
+}
+
+func TestBackupIndexExcludesPITR(t *testing.T) {
+	const chunk = defs.PITRfsPrefix + "/rs/chunk"
+	const backupFile = defs.PITRfsPrefix + "-other/file"
+	raw := &resyncTestStorage{
+		objects: []storage.FileInfo{
+			{Name: chunk, Size: 10},
+			{Name: backupFile, Size: 20},
+		},
+		liveStats: map[string]storage.FileInfo{chunk: {}},
+	}
+	stg := storage.NewSplitMergeMW(raw, 1)
+	_, listed, err := listResyncFiles(stg, "", defs.MetadataFileSuffix)
+	require.NoError(t, err)
+	_, err = listed.FileStat(chunk)
+	require.ErrorIs(t, err, storage.ErrNotExist)
+	info, err := listed.FileStat(backupFile)
+	require.NoError(t, err)
+	require.EqualValues(t, 20, info.Size)
+
+	raw.objects[1].NeedsStat = true
+	_, listed, err = listResyncFiles(stg, "", defs.MetadataFileSuffix)
+	require.NoError(t, err)
+	require.Same(t, stg, listed)
 }

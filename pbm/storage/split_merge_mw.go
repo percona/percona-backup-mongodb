@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/percona/percona-backup-mongodb/pbm/defs"
 	"github.com/percona/percona-backup-mongodb/pbm/errors"
 )
 
@@ -191,21 +192,66 @@ func (sm *SplitMergeMiddleware) ListWithFileStats(prefix, suffix string) ([]File
 		return nil, nil, errors.Wrap(err, "list files for mw list op")
 	}
 
+	return mergeListedFiles(objects, suffix), sm.withFileStats(prefix, objects), nil
+}
+
+func (sm *SplitMergeMiddleware) withFileStats(prefix string, objects []FileInfo) Storage {
 	keyPrefix := path.Join(prefix)
 	if keyPrefix != "" {
 		keyPrefix += "/"
 	}
-
-	sizes := make(map[string]int64, len(objects))
+	var sizes map[string]int64
 	for _, obj := range objects {
-		if !obj.NeedsStat {
-			sizes[keyPrefix+obj.Name] = obj.Size
+		// The root backup listing also includes the entire PITR timeline.
+		if obj.NeedsStat || (prefix == "" && strings.HasPrefix(obj.Name, defs.PITRfsPrefix+"/")) {
+			continue
 		}
+		if sizes == nil {
+			sizes = make(map[string]int64)
+		}
+		sizes[keyPrefix+obj.Name] = obj.Size
+	}
+	if sizes == nil {
+		return sm
 	}
 
 	view := *sm
 	view.s = listedFileStats{Storage: sm.s, sizes: sizes}
-	return mergeListedFiles(objects, suffix), &view, nil
+	return &view
+}
+
+// ListForScan reuses the listing for sequential reads. Only potential split files
+// need a lookup table so FileStat can check the base and contiguous parts.
+func (sm *SplitMergeMiddleware) ListForScan(prefix string) ([]FileInfo, Storage, error) {
+	objects, err := sm.s.List(prefix, "")
+	if err != nil {
+		return nil, nil, errors.Wrap(err, "list files for scan")
+	}
+
+	// Parts can precede their base or have no base at all.
+	split := make(map[string]bool)
+	for _, obj := range objects {
+		if base := GetBasePart(obj.Name); base != obj.Name {
+			split[base] = true
+			split[obj.Name] = true
+		}
+	}
+
+	files := objects[:0]
+	var parts []FileInfo
+	for _, obj := range objects {
+		if obj.Size >= sm.maxObjSize || split[obj.Name] {
+			parts = append(parts, obj)
+			continue
+		}
+		files = append(files, obj)
+	}
+	for _, file := range mergeListedFiles(parts, "") {
+		file.NeedsStat = true
+		files = append(files, file)
+	}
+	slices.SortFunc(files, func(a, b FileInfo) int { return strings.Compare(a.Name, b.Name) })
+	return files, sm.withFileStats(prefix, parts), nil
 }
 
 // List returns a list of FileInfo for all files specified with prefix,
