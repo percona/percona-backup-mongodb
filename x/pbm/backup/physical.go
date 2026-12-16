@@ -29,43 +29,22 @@ import (
 	"github.com/percona/percona-backup-mongodb/x/pbm/version"
 )
 
-var ErrInvalidOptions = errors.New("invalid backup options")
+var (
+	ErrInvalidOptions = errors.New("invalid backup options")
 
-// ErrNotAttached is returned when an agent without MongoDB connections is
-// asked to run its part of a backup.
-var ErrNotAttached = errors.New("agent is not attached to mongod")
+	// ErrNotAttached is returned when an agent without MongoDB connections is
+	// asked to run its part of a backup.
+	ErrNotAttached = errors.New("agent is not attached to mongod")
+)
 
-type Options struct {
-	Type             defs.BackupType          `json:"type"`
-	Compression      compress.CompressionType `json:"compression,omitempty"`
-	CompressionLevel *int                     `json:"compression_level,omitempty"`
-	NumParallelFiles int32                    `json:"num_parallel_files,omitempty"`
-	Profile          string                   `json:"profile,omitempty"`
-}
-
-func (o *Options) validate() error {
-	if o.Type != defs.PhysicalBackup {
-		return errors.Wrapf(ErrInvalidOptions,
-			"backup type %q: only %q is supported", o.Type, defs.PhysicalBackup)
-	}
-
-	if o.Compression == "" {
-		o.Compression = defaultCompression
-	}
-	if !compress.IsValidCompressionType(string(o.Compression)) {
-		return errors.Wrapf(ErrInvalidOptions, "compression type %q", o.Compression)
-	}
-
-	switch {
-	case o.NumParallelFiles < 0:
-		return errors.Wrapf(ErrInvalidOptions,
-			"number of parallel files %d: must be positive", o.NumParallelFiles)
-	case o.NumParallelFiles == 0:
-		o.NumParallelFiles = defaultNumParallelFiles
-	}
-
-	return nil
-}
+const (
+	PhaseStarting        phasesync.Phase = "starting"
+	PhaseMetaCreated     phasesync.Phase = "metaCreated"
+	PhaseMetaRSCreated   phasesync.Phase = "metaCreatedRS"
+	PhaseBackupCursor    phasesync.Phase = "backupCursor"
+	PhaseBackupCursorExt phasesync.Phase = "backupCursorExt"
+	PhaseDone            phasesync.Phase = "done"
+)
 
 var phases = []phasesync.Phase{
 	PhaseStarting,
@@ -77,29 +56,16 @@ var phases = []phasesync.Phase{
 }
 
 const (
-	PhaseStarting        phasesync.Phase = "starting"
-	PhaseMetaCreated     phasesync.Phase = "metaCreated"
-	PhaseMetaRSCreated   phasesync.Phase = "metaCreatedRS"
-	PhaseBackupCursor    phasesync.Phase = "backupCursor"
-	PhaseBackupCursorExt phasesync.Phase = "backupCursorExt"
-	PhaseDone            phasesync.Phase = "done"
-)
-
-const (
 	// barrierTTL is how long after an agent stops renewing its lease the rest
 	// of the group declares it lost.
 	barrierTTL = 10 * time.Second
 
 	// phasesPrefix is where the agents of a backup sync their phases.
 	phasesPrefix = "/pbm/tasks/phases/"
-)
 
-const (
 	// todo: get it from config
 	backupBufferSize = 10 * 1024
-)
 
-const (
 	// defaultCompression is what a backup is compressed with when the client
 	// asks for no particular compression.
 	defaultCompression = compress.CompressionTypeNone
@@ -152,6 +118,14 @@ func NewPhysSvc(
 	}
 }
 
+type Options struct {
+	Type             defs.BackupType          `json:"type"`
+	Compression      compress.CompressionType `json:"compression,omitempty"`
+	CompressionLevel *int                     `json:"compression_level,omitempty"`
+	NumParallelFiles int32                    `json:"num_parallel_files,omitempty"`
+	Profile          string                   `json:"profile,omitempty"`
+}
+
 // Start begins a new physical backup and returns as soon as the work is delegated.
 // Backup itself runs on the agents.
 func (s *PhysSvc) Start(ctx context.Context, opts Options) (*task.BackupTask, error) {
@@ -160,6 +134,30 @@ func (s *PhysSvc) Start(ctx context.Context, opts Options) (*task.BackupTask, er
 	}
 
 	return s.composer.Backup(ctx, newBackupName(), opts)
+}
+
+func (o *Options) validate() error {
+	if o.Type != defs.PhysicalBackup {
+		return errors.Wrapf(ErrInvalidOptions,
+			"backup type %q: only %q is supported", o.Type, defs.PhysicalBackup)
+	}
+
+	if o.Compression == "" {
+		o.Compression = defaultCompression
+	}
+	if !compress.IsValidCompressionType(string(o.Compression)) {
+		return errors.Wrapf(ErrInvalidOptions, "compression type %q", o.Compression)
+	}
+
+	switch {
+	case o.NumParallelFiles < 0:
+		return errors.Wrapf(ErrInvalidOptions,
+			"number of parallel files %d: must be positive", o.NumParallelFiles)
+	case o.NumParallelFiles == 0:
+		o.NumParallelFiles = defaultNumParallelFiles
+	}
+
+	return nil
 }
 
 // Run performs this agent's part (core) of the physical backup.
