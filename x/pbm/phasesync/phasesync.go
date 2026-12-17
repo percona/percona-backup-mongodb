@@ -10,6 +10,7 @@ import (
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/client/v3/concurrency"
+	"go.uber.org/zap"
 
 	"github.com/percona/percona-backup-mongodb/x/pbm/errors"
 )
@@ -191,6 +192,43 @@ func (b *Barrier) Advance(ctx context.Context, phase Phase) error {
 			}
 		}
 	}
+}
+
+// AdvanceWithLog calls Advance and logs phase timing.
+// It returns the time the phase was reached,
+// which callers pass as phaseStartTime for the next phase.
+func (b *Barrier) AdvanceWithLog(
+	ctx context.Context,
+	lg *zap.Logger,
+	phase Phase,
+	isSharded bool,
+	phaseStartTime time.Time,
+) (time.Time, error) {
+	workingD := time.Since(phaseStartTime)
+	lg = lg.With(zap.String("phase", string(phase)))
+	if isSharded {
+		lg.Info("advancing to phase, waiting for the group")
+	} else {
+		lg.Info("advancing to phase")
+	}
+
+	if err := b.Advance(ctx, phase); err != nil {
+		return time.Time{}, errors.Wrapf(err, "advance to %q", phase)
+	}
+
+	now := time.Now().UTC()
+	phaseD := now.Sub(phaseStartTime)
+	waitD := phaseD - workingD
+	if isSharded {
+		lg.Info("phase reached",
+			zap.Duration("working", workingD),
+			zap.Duration("waiting", waitD),
+			zap.Duration("total", phaseD))
+	} else {
+		lg.Info("phase reached", zap.Duration("total", phaseD))
+	}
+
+	return now, nil
 }
 
 // allReached checks if all agents reached the target phase.
