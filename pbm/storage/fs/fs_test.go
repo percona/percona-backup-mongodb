@@ -12,8 +12,28 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/percona/percona-backup-mongodb/pbm/storage"
 )
+
+func TestListedFileStatsFollowsSymlinks(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "target"), []byte("contents"), 0o600))
+	require.NoError(t, os.Symlink("target", filepath.Join(root, "link")))
+	require.NoError(t, os.Symlink("missing", filepath.Join(root, "dangling")))
+
+	stg, err := New(&Config{Path: root})
+	require.NoError(t, err)
+	_, listed, err := stg.(*storage.SplitMergeMiddleware).ListWithFileStats("", "")
+	require.NoError(t, err)
+
+	info, err := listed.FileStat("link")
+	require.NoError(t, err)
+	require.EqualValues(t, len("contents"), info.Size)
+	_, err = listed.FileStat("dangling")
+	require.ErrorIs(t, err, storage.ErrNotExist)
+}
 
 func TestList(t *testing.T) {
 	t.Run("basic usage", func(t *testing.T) {

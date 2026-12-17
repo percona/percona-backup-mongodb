@@ -437,6 +437,8 @@ func (s *S3) List(prefix, suffix string) ([]storage.FileInfo, error) {
 	}
 
 	var files []storage.FileInfo
+	sse := s.opts.ServerSideEncryption
+	usesCustomerKey := sse != nil && sse.SseCustomerAlgorithm != ""
 	paginator := s3.NewListObjectsV2Paginator(s.s3cli, lparams)
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(context.Background())
@@ -456,8 +458,9 @@ func (s *S3) List(prefix, suffix string) ([]storage.FileInfo, error) {
 
 			if strings.HasSuffix(f, suffix) {
 				files = append(files, storage.FileInfo{
-					Name: f,
-					Size: *obj.Size,
+					Name:      f,
+					Size:      aws.ToInt64(obj.Size),
+					NeedsStat: obj.Size == nil || usesCustomerKey,
 				})
 			}
 		}
