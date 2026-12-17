@@ -168,13 +168,13 @@ func (s *PhysSvc) Run(
 	isLeader bool,
 	rawOpts json.RawMessage,
 ) (err error) {
-	if s.nodeConn == nil || s.leadConn == nil {
-		return ErrNotAttached
-	}
-
 	lg := s.lg.With(zap.String("backup", name), zap.Bool("leader", isLeader))
 	lg.Info("running backup")
 	startTime := time.Now().UTC()
+
+	if s.nodeConn == nil || s.leadConn == nil {
+		return ErrNotAttached
+	}
 
 	opts := Options{}
 	if err := json.Unmarshal(rawOpts, &opts); err != nil {
@@ -209,7 +209,7 @@ func (s *PhysSvc) Run(
 		}
 	}()
 
-	pTS, err := s.advance(ctx, lg, b, PhaseStarting, isSharded, startTime)
+	pTS, err := b.AdvanceWithLog(ctx, lg, PhaseStarting, isSharded, startTime)
 	if err != nil {
 		return err
 	}
@@ -262,7 +262,7 @@ func (s *PhysSvc) Run(
 		}
 	}()
 
-	pTS, err = s.advance(ctx, lg, b, PhaseMetaCreated, isSharded, pTS)
+	pTS, err = b.AdvanceWithLog(ctx, lg, PhaseMetaCreated, isSharded, pTS)
 	if err != nil {
 		return err
 	}
@@ -312,7 +312,7 @@ func (s *PhysSvc) Run(
 		}
 	}()
 
-	pTS, err = s.advance(ctx, lg, b, PhaseMetaRSCreated, isSharded, pTS)
+	pTS, err = b.AdvanceWithLog(ctx, lg, PhaseMetaRSCreated, isSharded, pTS)
 	if err != nil {
 		return err
 	}
@@ -359,7 +359,7 @@ func (s *PhysSvc) Run(
 		return errors.Wrap(err, "update metadata")
 	}
 
-	pTS, err = s.advance(ctx, lg, b, PhaseBackupCursor, isSharded, pTS)
+	pTS, err = b.AdvanceWithLog(ctx, lg, PhaseBackupCursor, isSharded, pTS)
 	if err != nil {
 		return err
 	}
@@ -392,7 +392,7 @@ func (s *PhysSvc) Run(
 	} else {
 		data = append(data, *stgb)
 	}
-	pTS, err = s.advance(ctx, lg, b, PhaseBackupCursorExt, isSharded, pTS)
+	pTS, err = b.AdvanceWithLog(ctx, lg, PhaseBackupCursorExt, isSharded, pTS)
 	if err != nil {
 		return err
 	}
@@ -411,7 +411,7 @@ func (s *PhysSvc) Run(
 		return errors.Wrap(err, "set RS done status")
 	}
 
-	_, err = s.advance(ctx, lg, b, PhaseDone, isSharded, pTS)
+	_, err = b.AdvanceWithLog(ctx, lg, PhaseDone, isSharded, pTS)
 	if err != nil {
 		return err
 	}
@@ -434,42 +434,6 @@ func (s *PhysSvc) Run(
 		zap.Time("finish", finishTime),
 		zap.Duration("duration", finishTime.Sub(startTime)))
 	return nil
-}
-
-// advance moves this agent to phase and blocks until the rest of the group reaches it.
-// It adds duration logging info for sharded cluster and RS.
-func (s *PhysSvc) advance(
-	ctx context.Context,
-	lg *zap.Logger,
-	b *phasesync.Barrier,
-	phase phasesync.Phase,
-	isSharded bool,
-	phaseStartTime time.Time,
-) (time.Time, error) {
-	workingD := time.Now().UTC().Sub(phaseStartTime)
-	lg = lg.With(zap.String("phase", string(phase)))
-	if isSharded {
-		lg.Info("advancing to phase, waiting for the group")
-	} else {
-		lg.Info("advancing to phase")
-	}
-
-	if err := b.Advance(ctx, phase); err != nil {
-		return time.Time{}, errors.Wrapf(err, "advance to %q", phase)
-	}
-
-	phaseD := time.Now().UTC().Sub(phaseStartTime)
-	waitD := phaseD - workingD
-	if isSharded {
-		lg.Info("phase reached",
-			zap.Duration("working", workingD),
-			zap.Duration("waiting", waitD),
-			zap.Duration("total", phaseD))
-	} else {
-		lg.Info("phase reached", zap.Duration("total", phaseD))
-	}
-
-	return time.Now().UTC(), nil
 }
 
 func (s *PhysSvc) initMeta(
@@ -707,7 +671,6 @@ func (s *PhysSvc) setClusterSize(ctx context.Context, lg *zap.Logger, name strin
 	return s.repo.SetSize(ctx, name, size, sizeUncompressed)
 }
 
-// newBackupName renders a backup name for the given time.
 // phasePrefix is the namespace the agents of one backup sync their phases in.
 func phasePrefix(backupName string) string {
 	return phasesPrefix + backupName + "/"
