@@ -16,7 +16,7 @@ import (
 )
 
 // current PBM version
-const version = "2.17.1"
+const version = "2.18.0"
 
 var (
 	platform  string
