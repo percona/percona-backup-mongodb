@@ -13,6 +13,7 @@ import (
 	"github.com/mongodb/mongo-tools/common/bsonutil"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/readconcern"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/percona/percona-backup-mongodb/pbm/errors"
@@ -100,6 +101,10 @@ type BackupOptions struct {
 	DocFilter DocFilterFn
 
 	ParallelColls int
+
+	// ReadConcern is the read concern that PBM is configured with, for reading
+	// the collections. Without one, they're read with majority, PBM's default.
+	ReadConcern *readconcern.ReadConcern
 }
 
 type backupImpl struct {
@@ -113,6 +118,8 @@ type backupImpl struct {
 	fcv           string
 
 	concurrency int
+
+	readConcernLevel string
 }
 
 func NewBackup(ctx context.Context, options BackupOptions) (*backupImpl, error) {
@@ -129,6 +136,9 @@ func NewBackup(ctx context.Context, options BackupOptions) (*backupImpl, error) 
 	}
 	if options.DocFilter != nil {
 		bcp.docFilter = options.DocFilter
+	}
+	if options.ReadConcern != nil {
+		bcp.readConcernLevel = options.ReadConcern.Level
 	}
 	if options.ParallelColls > 0 {
 		bcp.concurrency = options.ParallelColls
@@ -333,26 +343,42 @@ func (bcp *backupImpl) dumpAllCollections(ctx context.Context, nss []*NamespaceV
 	return eg.Wait()
 }
 
+// dumpCollection reads the collection by the UUID it had when it was listed, not by name.
+// Replay applies oplog entries by UUID, so the dump must hold that UUID's documents. Between
+// listing and reading, the name may already belong to another collection, for example after
+// `drop X` and `renameCollection X_temp X`.
 func (bcp *backupImpl) dumpCollection(ctx context.Context, ns *NamespaceV2) error {
-	count, err := bcp.conn.Database(ns.DB).Collection(ns.Name).EstimatedDocumentCount(ctx)
+	db := bcp.conn.Database(ns.DB)
+	coll := collectionRef(ns)
+	// The driver sends commands as given, without the client's read concern.
+	rc := readConcernDoc(bcp.readConcernLevel)
+
+	count, err := countDocuments(ctx, db, coll, rc)
 	if err != nil {
-		return errors.Wrap(err, "estimate document count")
+		if isNamespaceNotFound(err) {
+			// Dropped after it was listed. Replaying the drop removes it again.
+			return nil
+		}
+		return errors.Wrap(err, "count documents")
 	}
 	if count == 0 {
 		return nil
 	}
+
+	cur, err := db.RunCommandCursor(ctx, bson.D{{"find", coll}, {"readConcern", rc}})
+	if err != nil {
+		if isNamespaceNotFound(err) {
+			return nil
+		}
+		return errors.Wrap(err, "find")
+	}
+	defer cur.Close(ctx)
 
 	file, err := bcp.newFile(ns.NS())
 	if err != nil {
 		return errors.Wrap(err, "new file")
 	}
 	defer file.Close()
-
-	cur, err := bcp.conn.Database(ns.DB).Collection(ns.Name).Find(ctx, bson.D{})
-	if err != nil {
-		return errors.Wrap(err, "find")
-	}
-	defer cur.Close(ctx)
 
 	crc := crc64.New(crc64.MakeTable(crc64.ECMA))
 	size := int64(0)
@@ -389,6 +415,44 @@ func (bcp *backupImpl) dumpCollection(ctx context.Context, ns *NamespaceV2) erro
 	ns.Size = size
 	ns.CRC = int64(crc.Sum64())
 	return nil
+}
+
+const namespaceNotFound = 26
+
+// readConcernDoc returns the readConcern field of a command, for the given
+// level or, without one, majority.
+func readConcernDoc(level string) bson.D {
+	if level == "" {
+		level = readconcern.Majority().Level
+	}
+	return bson.D{{"level", level}}
+}
+
+// collectionRef returns the collection's listed UUID, which commands such as find and count
+// accept in place of the collection name. Without a recorded UUID, it returns the name.
+func collectionRef(ns *NamespaceV2) any {
+	data, err := hex.DecodeString(ns.UUID)
+	if err != nil || len(data) != 16 {
+		return ns.Name
+	}
+	return bson.Binary{Subtype: bson.TypeBinaryUUID, Data: data}
+}
+
+// countDocuments returns the collection's document count from its metadata,
+// like EstimatedDocumentCount. coll is a collection name or UUID.
+func countDocuments(ctx context.Context, db *mongo.Database, coll any, readConcern bson.D) (int64, error) {
+	var res struct {
+		N int64 `bson:"n"`
+	}
+	err := db.RunCommand(ctx, bson.D{{"count", coll}, {"readConcern", readConcern}}).Decode(&res)
+	return res.N, err
+}
+
+// isNamespaceNotFound reports whether a command failed because its collection doesn't exist.
+// For a command given a UUID, that means no collection has that UUID anymore.
+func isNamespaceNotFound(err error) bool {
+	var serverErr mongo.ServerError
+	return errors.As(err, &serverErr) && serverErr.HasErrorCode(namespaceNotFound)
 }
 
 func (bcp *backupImpl) writeMeta(collections []*NamespaceV2) error {
