@@ -397,8 +397,13 @@ func checkBackup(
 		return "", defs.ExternalBackup, nil
 	}
 
+	pitr := o.pitr
+	if pitr == "" {
+		pitr = o.nativePITR
+	}
+
 	b := o.bcp
-	if o.pitr != "" && o.pitrBase != "" {
+	if pitr != "" && o.pitrBase != "" {
 		b = o.pitrBase
 	}
 
@@ -411,7 +416,7 @@ func checkBackup(
 		}
 	} else {
 		var ts bson.Timestamp
-		ts, err = parseTS(o.pitr)
+		ts, err = parseTS(pitr)
 		if err != nil {
 			return "", "", errors.Wrap(err, "parse pitr")
 		}
@@ -920,9 +925,6 @@ func validateExternalOpts(o *restoreOpts) error {
 		return errors.New("Specifying mongod config is only possible for external restore (--external).")
 	}
 	if o.nativePITR != "" {
-		if !o.extern {
-			return errors.New("--native-pitr requires --external.")
-		}
 		if o.ts != "" {
 			return errors.New("--native-pitr can't be used with --ts.")
 		}

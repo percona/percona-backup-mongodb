@@ -121,7 +121,7 @@ func TestNativePITRValidation(t *testing.T) {
 		{
 			desc:    "native pitr without external",
 			opts:    restoreOpts{nativePITR: "1682093090,9"},
-			wantErr: true,
+			wantErr: false,
 		},
 		{
 			desc:    "native pitr with ts",

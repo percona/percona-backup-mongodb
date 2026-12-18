@@ -1284,8 +1284,6 @@ func (r *PhysRestore) Snapshot(
 
 	if !cmd.NativePITR.IsZero() {
 		switch {
-		case !cmd.External:
-			return errors.New("native pitr requires an external restore")
 		case !cmd.ExtTS.IsZero():
 			return errors.New("native pitr can't be used with --ts")
 		case cmd.Exit:

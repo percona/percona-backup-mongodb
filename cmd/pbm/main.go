@@ -809,16 +809,21 @@ func (app *pbmApp) buildRestoreCmd() *cobra.Command {
 		Short: "Restore backup",
 		Args: func(cmd *cobra.Command, args []string) error {
 			timeFlag, _ := cmd.Flags().GetString("time")
+			nativeFlag, _ := cmd.Flags().GetString("native-pitr")
 			external, _ := cmd.Flags().GetBool("external")
 
 			hasBackup := len(args) > 0
 			hasTime := timeFlag != ""
+			hasNativeTime := nativeFlag != ""
 
 			if hasBackup && hasTime {
 				return errors.New("backup name and --time cannot be used together")
 			}
-			if !external && !hasBackup && !hasTime {
-				return errors.New("specify a backup name, --time, or --external")
+			if hasBackup && hasNativeTime {
+				return errors.New("backup name and --native-pitr cannot be used together")
+			}
+			if !external && !hasBackup && !hasTime && !hasNativeTime {
+				return errors.New("specify a backup name, --time, --native-pitr, or --external")
 			}
 
 			return nil
