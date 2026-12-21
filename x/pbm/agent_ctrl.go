@@ -2,15 +2,15 @@ package pbm
 
 import (
 	"context"
-	"errors"
-	"fmt"
-	"log"
+
+	"go.uber.org/zap"
 
 	"github.com/percona/percona-backup-mongodb/x/pbm/api"
 	"github.com/percona/percona-backup-mongodb/x/pbm/backup"
 	"github.com/percona/percona-backup-mongodb/x/pbm/config"
 	"github.com/percona/percona-backup-mongodb/x/pbm/connect"
 	"github.com/percona/percona-backup-mongodb/x/pbm/disco"
+	"github.com/percona/percona-backup-mongodb/x/pbm/errors"
 	"github.com/percona/percona-backup-mongodb/x/pbm/etcd"
 	"github.com/percona/percona-backup-mongodb/x/pbm/status"
 	"github.com/percona/percona-backup-mongodb/x/pbm/task"
@@ -19,82 +19,84 @@ import (
 // RunCtrlAgent starts the control agent: it joins the PBM discovery cluster,
 // brings up embedded etcd, and blocks until ctx is canceled or the server
 // reports a fatal error.
-func RunCtrlAgent(ctx context.Context, cfg *CtrlAgentConfig) error {
-	nodeConn, err := connect.ConnectDirect(ctx, cfg.MongoURI)
+func RunCtrlAgent(
+	ctx context.Context,
+	lg, etcdLg, serfLg *zap.Logger,
+	cfg *CtrlAgentConfig,
+) error {
+	ac, err := connect.ConnectAgent(ctx, lg, cfg.MongoURI, cfg.Name)
 	if err != nil {
-		return fmt.Errorf("connect local mongod: %w", err)
+		return errors.Wrap(err, "resolve agent")
 	}
-	defer connect.Disconnect(nodeConn)
+	defer ac.Disconnect(context.Background(), lg)
 
-	leadConn, err := connect.Connect(ctx, cfg.MongoURI, "pbmx-agent")
+	lg = lg.With(zap.String("agent", ac.Name))
+
+	statusSvc := status.NewForCtrlAgent(lg, ac.Name, ac.NodeConn, cfg.APISrvPort)
+
+	d, err := disco.Start(ctx, lg, serfLg, ac.Name, cfg.WorkerAgentConfig.Config, statusSvc.DiscoSync())
 	if err != nil {
-		return fmt.Errorf("connect cluster leader: %w", err)
-	}
-	defer leadConn.Disconnect(ctx)
-
-	statusSvc := status.NewForCtrlAgent(cfg.Name, nodeConn, cfg.APISrvPort)
-
-	d, err := disco.Start(ctx, cfg.Name, cfg.WorkerAgentConfig.Config, statusSvc.DiscoSync())
-	if err != nil {
-		return fmt.Errorf("start pbm cluster: %w", err)
+		return errors.Wrap(err, "start pbm cluster")
 	}
 	defer func() {
 		if err := d.Stop(); err != nil {
-			log.Printf("serf shutdown: %v", err)
+			lg.Warn("serf shutdown", zap.Error(err))
 		}
 	}()
-	log.Printf("ctrl-agent: %s added to PBM cluster", cfg.Name)
+	lg.Info("added to PBM cluster")
 
-	etcdSrv, err := etcd.Start(ctx, cfg.Name, cfg.Config)
+	etcdSrv, err := etcd.Start(ctx, etcdLg, ac.Name, cfg.Config)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return nil
 		}
-		return fmt.Errorf("start etcd: %w", err)
+		return errors.Wrap(err, "start etcd")
 	}
 	defer etcdSrv.Close()
-	log.Printf("ctrl-agent %s started control collection db", cfg.Name)
+	lg.Info("started control collection db")
 
 	backupRepo := backup.New(etcdSrv.Client())
-	storageResyncer := backup.NewStorageResyncer(backupRepo)
+	storageResyncer := backup.NewStorageResyncer(lg, backupRepo)
 	configSvc := config.New(etcdSrv.Client(), storageResyncer)
 	physSvc := backup.NewPhysSvc(
+		lg,
 		etcdSrv.Client(),
 		backupRepo,
-		nodeConn,
-		leadConn,
+		ac.NodeConn,
+		ac.LeadConn,
 		statusSvc,
 		configSvc,
-		cfg.Name,
-		task.NewComposer(etcdSrv.Client(), task.NewScheduler(statusSvc, configSvc)),
+		ac.Name,
+		task.NewComposer(lg, etcdSrv.Client(), task.NewScheduler(statusSvc, configSvc)),
 	)
 
-	inbox := task.NewInbox(etcdSrv.Client(), cfg.Name, physSvc)
+	inbox := task.NewInbox(lg, etcdSrv.Client(), ac.Name, physSvc)
 	go func() {
-		log.Printf("run inbox for agent: %s", cfg.Name)
+		lg.Info("run inbox")
 		if err := inbox.Run(ctx); err != nil {
-			log.Printf("ctrl-agent: task inbox: %v", err)
+			lg.Info("task inbox stopped", zap.Error(err))
 		}
 	}()
 
 	// wire the status service before starting its loop
 	statusSvc.SetPublisher(d)
+	statusSvc.SetRepo(status.NewRepo(etcdSrv.Client()))
 	statusSvc.SetLeaderChecker(etcdSrv)
 	go statusSvc.Run(ctx)
 
 	apiSrv := api.Start(
 		api.Config{Port: cfg.APISrvPort},
-		api.NewRouter(statusSvc, configSvc, backupRepo, physSvc),
+		api.NewRouter(lg, statusSvc, configSvc, backupRepo, physSvc),
 	)
-	log.Printf("ctrl-agent %s started REST API on port %d", cfg.Name, cfg.APISrvPort)
+	lg.Info("started REST API", zap.Int("port", cfg.APISrvPort))
 
 	select {
 	case <-ctx.Done():
-		log.Printf("agent: %s is shutdown", cfg.Name)
+		lg.Info("agent is shutdown")
 		return nil
 	case err := <-etcdSrv.Err():
-		return fmt.Errorf("embedded etcd stopped: %w", err)
+		return errors.Wrap(err, "embedded etcd stopped")
 	case err := <-apiSrv.Err():
-		return fmt.Errorf("api server stopped: %w", err)
+		return errors.Wrap(err, "api server stopped")
 	}
 }

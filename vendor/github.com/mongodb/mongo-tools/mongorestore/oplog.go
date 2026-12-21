@@ -13,7 +13,7 @@ import (
 	"strings"
 
 	"github.com/ccoveille/go-safecast/v2"
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 	"github.com/mongodb/mongo-tools/common/bsonutil"
 	"github.com/mongodb/mongo-tools/common/db"
 	"github.com/mongodb/mongo-tools/common/dumprestore"
@@ -366,11 +366,6 @@ func (restore *MongoRestore) HandleNonTxnOp(oplogCtx *oplogContext, op db.Oplog)
 			}
 			return nil
 		case "collMod":
-			if restore.serverVersion.GTE(db.Version{4, 1, 11}) {
-				_, _ = bsonutil.RemoveKey("noPadding", &op.Object)
-				_, _ = bsonutil.RemoveKey("usePowerOf2Sizes", &op.Object)
-			}
-
 			indexModValue, found := bsonutil.RemoveKey("index", &op.Object)
 			if !found {
 				break
@@ -477,11 +472,21 @@ func (restore *MongoRestore) ApplyOp(session *mongo.Client, op db.Oplog) error {
 	ctx, cancel := restore.writeContext()
 	defer cancel()
 
+	// A timeseries bucket append is replicated as a compressed-column diff whose byte offsets
+	// are only meaningful against the exact pre-image it was computed from. Replaying a window
+	// that overlaps the dumped data re-applies some diffs against a newer bucket, which the
+	// per-op bucket validation rejects even though later diffs repair it. These diffs are
+	// applied without that validation during replication, so bypass it for them on the servers
+	// that write compressed diffs. Later diffs overwrite the repaired region, so the restored
+	// bucket matches the source.
+	bypassValidation := restore.OutputOptions.BypassDocumentValidation ||
+		(restore.serverVersion.GTE(db.Version{8, 0, 0}) && isCompressedBucketDiff(op))
+
 	singleRes := session.Database("admin").RunCommand(
 		ctx,
 		bson.D{
 			{"applyOps", []db.Oplog{op}},
-			{"bypassDocumentValidation", restore.OutputOptions.BypassDocumentValidation},
+			{"bypassDocumentValidation", bypassValidation},
 		},
 	)
 	if err := singleRes.Err(); err != nil {
@@ -499,6 +504,47 @@ func (restore *MongoRestore) ApplyOp(session *mongo.Client, op db.Oplog) error {
 	}
 
 	return nil
+}
+
+// isCompressedBucketDiff reports whether op is a timeseries bucket append: a $v:2 update whose
+// object carries a byte-offset diff into the bucket's compressed columns. An ordinary $v:2 update
+// diff is not a bucket append, so the diff must also carry the bucket control and data sections
+// ("scontrol" and "sdata"); an ordinary diff only has "u"/"d"/"i"/"a"/"s<field>" sections.
+// Detecting the sections, rather than the namespace, keeps this working for both viewful buckets
+// (db.system.buckets.<coll>) and viewless ones (the logical collection name).
+func isCompressedBucketDiff(op db.Oplog) bool {
+	if op.Operation != "u" {
+		return false
+	}
+
+	version, err := bsonutil.FindValueByKey("$v", &op.Object)
+	if err != nil {
+		return false
+	}
+
+	var diffVersion int64
+	switch v := version.(type) {
+	case int32:
+		diffVersion = int64(v)
+	case int64:
+		diffVersion = v
+	default:
+		return false
+	}
+
+	if diffVersion != 2 {
+		return false
+	}
+
+	diff, err := bsonutil.FindSubdocumentByKey("diff", &op.Object)
+	if err != nil {
+		return false
+	}
+
+	_, controlErr := bsonutil.FindValueByKey("scontrol", &diff)
+	_, dataErr := bsonutil.FindValueByKey("sdata", &diff)
+
+	return controlErr == nil && dataErr == nil
 }
 
 // TimestampBeforeLimit returns true if the given timestamp is allowed to be
@@ -556,30 +602,11 @@ func ParseTimestampFlag(ts string) (bson.Timestamp, error) {
 	return bson.Timestamp{T: secsU32, I: incU32}, nil
 }
 
-// Server versions 3.6.0-3.6.8 and 4.0.0-4.0.2 require a 'ui' field
-// in the createIndexes command.
-func (restore *MongoRestore) needsCreateIndexWorkaround() bool {
-	sv := restore.serverVersion
-	if (sv.GTE(db.Version{3, 6, 0}) && sv.LTE(db.Version{3, 6, 8})) ||
-		(sv.GTE(db.Version{4, 0, 0}) && sv.LTE(db.Version{4, 0, 2})) {
-		return true
-	}
-	return false
-}
-
 // filterUUIDs removes 'ui' entries from ops, including nested applyOps ops.
-// It also modifies ops that rely on 'ui'.
 func (restore *MongoRestore) filterUUIDs(op db.Oplog) (db.Oplog, error) {
 	// Remove UUIDs from oplog entries
 	if !restore.OutputOptions.PreserveUUID {
 		op.UI = nil
-
-		// The createIndexes oplog command requires 'ui' for some server versions, so
-		// in that case we fall back to an old-style system.indexes insert.
-		if op.Operation == "c" && op.Object[0].Key == "createIndexes" &&
-			restore.needsCreateIndexWorkaround() {
-			return convertCreateIndexToIndexInsert(op)
-		}
 	}
 
 	// Check for and filter nested applyOps ops
@@ -605,34 +632,6 @@ func (restore *MongoRestore) filterRecordIdsReplicated(op db.Oplog) db.Oplog {
 	}
 
 	return op
-}
-
-// convertCreateIndexToIndexInsert converts from new-style create indexes
-// command to old style special index insert.
-func convertCreateIndexToIndexInsert(op db.Oplog) (db.Oplog, error) {
-	dbName, _ := util.SplitNamespace(op.Namespace)
-
-	cmdValue := op.Object[0].Value
-	collName, ok := cmdValue.(string)
-	if !ok {
-		return db.Oplog{}, fmt.Errorf("unknown format for createIndexes")
-	}
-
-	indexSpec := op.Object[1:]
-	if len(indexSpec) < 3 {
-		return db.Oplog{}, fmt.Errorf("unknown format for createIndexes, index spec " +
-			"must have at least \"v\", \"key\", and \"name\" fields")
-	}
-
-	// createIndexes does not include the "ns" field but index inserts
-	// do. Add it as the third field, after "v", "key", and "name".
-	ns := bson.D{{"ns", fmt.Sprintf("%s.%s", dbName, collName)}}
-	indexSpec = append(indexSpec[:3], append(ns, indexSpec[3:]...)...)
-	op.Object = indexSpec
-	op.Namespace = fmt.Sprintf("%s.system.indexes", dbName)
-	op.Operation = "i"
-
-	return op, nil
 }
 
 // extractIndexDocumentFromCommitIndexBuilds extracts the index specs out of  "commitIndexBuild" oplog entry and convert to IndexDocument

@@ -255,12 +255,22 @@ func chunks(
 		return nil, errors.Wrap(err, "get chunks index")
 	}
 
+	if err := checkChunks(stg, chunks, from, to); err != nil {
+		return nil, err
+	}
+
+	return chunks, nil
+}
+
+// checkChunks checks that the chunks cover [from, to] without gaps and are
+// on the storage.
+func checkChunks(stg storage.Storage, chunks []oplog.OplogChunk, from, to bson.Timestamp) error {
 	if len(chunks) == 0 {
-		return nil, errors.New("no chunks found")
+		return errors.New("no chunks found")
 	}
 
 	if chunks[len(chunks)-1].EndTS.Compare(to) == -1 {
-		return nil, errors.Errorf(
+		return errors.Errorf(
 			"no chunk with the target time, the last chunk ends on %v",
 			chunks[len(chunks)-1].EndTS)
 	}
@@ -268,7 +278,7 @@ func chunks(
 	last := from
 	for _, c := range chunks {
 		if last.Compare(c.StartTS) == -1 {
-			return nil, errors.Errorf(
+			return errors.Errorf(
 				"integrity vilolated, expect chunk with start_ts %v, but got %v",
 				last, c.StartTS)
 		}
@@ -276,13 +286,13 @@ func chunks(
 
 		_, err := stg.FileStat(c.FName)
 		if err != nil {
-			return nil, errors.Errorf(
+			return errors.Errorf(
 				"failed to ensure chunk %v.%v on the storage, file: %s, error: %v",
 				c.StartTS, c.EndTS, c.FName, err)
 		}
 	}
 
-	return chunks, nil
+	return nil
 }
 
 type applyOplogOption struct {
@@ -293,6 +303,7 @@ type applyOplogOption struct {
 	unsafe        bool
 	sessUUID      string
 	usersAndRoles bool
+	catalog       []oplog.CatalogCollection
 }
 
 type (
@@ -363,6 +374,7 @@ func applyOplog(
 	}
 	oplogRestore.SetTimeframe(startTS, endTS)
 	oplogRestore.SetIncludeNS(options.nss)
+	oplogRestore.ConfigureCatalogReplay(options.catalog)
 	err = oplogRestore.SetCloneNS(ctx, options.cloudNS)
 	if errors.Is(err, oplog.ErrNoCloningNamespace) {
 		log.Info("cloning namespace doesn't exist so oplog will not be applied")

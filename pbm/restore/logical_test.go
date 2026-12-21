@@ -20,6 +20,7 @@ import (
 	"github.com/percona/percona-backup-mongodb/pbm/snapshot"
 	"github.com/percona/percona-backup-mongodb/pbm/storage"
 	"github.com/percona/percona-backup-mongodb/pbm/topo"
+	"github.com/percona/percona-backup-mongodb/pbm/version"
 )
 
 func TestResolveNamespace(t *testing.T) {
@@ -43,6 +44,24 @@ func TestResolveNamespace(t *testing.T) {
 				nssBackup:  []string{},
 				nssRestore: []string{},
 				want:       []string{},
+			},
+			{
+				desc:       "full backup -> wildcard restore",
+				nssBackup:  []string{},
+				nssRestore: []string{"*.*"},
+				want:       []string{},
+			},
+			{
+				desc:       "selective database backup -> wildcard restore",
+				nssBackup:  []string{"d.*"},
+				nssRestore: []string{"*.*"},
+				want:       []string{"d.*"},
+			},
+			{
+				desc:       "selective collection backup -> wildcard restore",
+				nssBackup:  []string{"d.a", "d.b"},
+				nssRestore: []string{"*.*"},
+				want:       []string{"d.a", "d.b"},
 			},
 			{
 				desc:       "full backup -> selective restore",
@@ -378,19 +397,83 @@ func TestShouldRestoreUsersAndRoles(t *testing.T) {
 	})
 }
 
+func TestCheckSnapshotRejectsLegacySelectiveRestore(t *testing.T) {
+	tests := []struct {
+		name      string
+		backupNS  []string
+		restoreNS []string
+		fcv       string
+	}{
+		{
+			name:      "database selection",
+			restoreNS: []string{"db.*"},
+		},
+		{
+			name:      "collection selection with FCV metadata",
+			restoreNS: []string{"db.col"},
+			fcv:       "8.0",
+		},
+		{
+			name:     "selective backup",
+			backupNS: []string{"db.col"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Reject unsupported selections before accessing database clients.
+			// Leave Restore uninitialized to enforce that ordering.
+			r := &Restore{}
+			bcp := &backup.BackupMeta{
+				Type:       defs.LogicalBackup,
+				Status:     defs.StatusDone,
+				PBMVersion: "1.8.0",
+				FCV:        tt.fcv,
+				Namespaces: tt.backupNS,
+			}
+
+			err := r.checkSnapshot(context.Background(), bcp, tt.restoreNS)
+			require.EqualError(t, err, "selective restore is not supported from legacy backup")
+		})
+	}
+}
+
+func TestCheckSnapshotRejectsIncompatiblePBMVersion(t *testing.T) {
+	// Use full restore to reach the version check, not the legacy-selective guard.
+	// Leave clients uninitialized: rejection must happen before database access.
+	r := &Restore{}
+	bcp := &backup.BackupMeta{
+		Type:       defs.LogicalBackup,
+		Status:     defs.StatusDone,
+		PBMVersion: "1.4.1",
+	}
+
+	err := r.checkSnapshot(context.Background(), bcp, nil)
+	require.ErrorContains(t, err, "backup PBM v1.4.1 is incompatible")
+}
+
+func TestCleanupDatabasesCloning(t *testing.T) {
+	// Cloning must return immediately, before accessing topology or database clients.
+	// Leave Restore uninitialized so the test fails if cleanup reaches those dependencies.
+	r := &Restore{}
+	cloneNS := snapshot.CloneNS{FromNS: "db.a", ToNS: "db.b"}
+
+	err := r.cleanupDatabases(context.Background(), []string{cloneNS.FromNS}, cloneNS)
+	require.NoError(t, err)
+}
+
 func TestSelRestoreDBCleanup(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("drop single database", func(t *testing.T) {
+	t.Run("drop single database with custom shard ID", func(t *testing.T) {
 		r, db := createCleanupRestoreTest(t, "rs0")
 
-		err := createConfigDatabasesDoc(t, "db", "rs0")
+		err := createConfigDatabasesDoc(t, "db", "custom-shard")
 		if err != nil {
 			t.Fatalf("create config.databases doc: %v", err)
 		}
 
 		nss := []string{"db.*"}
-		err = r.selRestoreDBCleanup(ctx, nss)
+		err = r.selRestoreDBCleanup(ctx, nss, "custom-shard")
 		if err != nil {
 			t.Fatalf("selRestoreDBCleanup: %v", err)
 		}
@@ -406,16 +489,16 @@ func TestSelRestoreDBCleanup(t *testing.T) {
 		}
 	})
 
-	t.Run("drop single collection", func(t *testing.T) {
+	t.Run("drop single collection with custom shard ID", func(t *testing.T) {
 		r, db := createCleanupRestoreTest(t, "rs0")
 
-		err := createConfigDatabasesDoc(t, "db", "rs0")
+		err := createConfigDatabasesDoc(t, "db", "custom-shard")
 		if err != nil {
 			t.Fatalf("create config.databases doc: %v", err)
 		}
 
 		nss := []string{"db.coll"}
-		err = r.selRestoreDBCleanup(ctx, nss)
+		err = r.selRestoreDBCleanup(ctx, nss, "custom-shard")
 		if err != nil {
 			t.Fatalf("selRestoreDBCleanup: %v", err)
 		}
@@ -434,20 +517,21 @@ func TestSelRestoreDBCleanup(t *testing.T) {
 		}
 	})
 
-	t.Run("drop multiple databases", func(t *testing.T) {
-		r, db := createCleanupRestoreTest(t, "rs0")
+	t.Run("drop multiple databases owned by config shard", func(t *testing.T) {
+		r, db := createCleanupRestoreTest(t, "cfg")
+		r.nodeInfo.ConfigSvr = 2
 
-		err := createConfigDatabasesDoc(t, "db1", "rs0")
+		err := createConfigDatabasesDoc(t, "db1", "config")
 		if err != nil {
 			t.Fatalf("create config.databases doc 1: %v", err)
 		}
-		err = createConfigDatabasesDoc(t, "db2", "rs0")
+		err = createConfigDatabasesDoc(t, "db2", "config")
 		if err != nil {
 			t.Fatalf("create config.databases doc 2: %v", err)
 		}
 
 		nss := []string{"db1.*", "db2.*"}
-		err = r.selRestoreDBCleanup(ctx, nss)
+		err = r.selRestoreDBCleanup(ctx, nss, "config")
 		if err != nil {
 			t.Fatalf("selRestoreDBCleanup: %v", err)
 		}
@@ -479,7 +563,7 @@ func TestSelRestoreDBCleanup(t *testing.T) {
 		}
 
 		nss := []string{"db1.c1", "db2.c2", "db2.c3", "db1.*"}
-		err = r.selRestoreDBCleanup(ctx, nss)
+		err = r.selRestoreDBCleanup(ctx, nss, "rs0")
 		if err != nil {
 			t.Fatalf("selRestoreDBCleanup: %v", err)
 		}
@@ -504,11 +588,16 @@ func TestSelRestoreDBCleanup(t *testing.T) {
 		}
 	})
 
-	t.Run("skip admin and config databases", func(t *testing.T) {
+	t.Run("skip protected databases", func(t *testing.T) {
 		r, db := createCleanupRestoreTest(t, "rs0")
 
-		nss := []string{defs.DB + ".*", defs.ConfigDB + ".*"}
-		err := r.selRestoreDBCleanup(ctx, nss)
+		for _, name := range []string{defs.DB, defs.ConfigDB, "local"} {
+			err := createConfigDatabasesDoc(t, name, "rs0")
+			require.NoError(t, err)
+		}
+
+		nss := []string{defs.DB + ".*", defs.ConfigDB + ".*", "local.*"}
+		err := r.selRestoreDBCleanup(ctx, nss, "rs0")
 		if err != nil {
 			t.Fatalf("selRestoreDBCleanup: %v", err)
 		}
@@ -525,7 +614,7 @@ func TestSelRestoreDBCleanup(t *testing.T) {
 		r, db := createCleanupRestoreTest(t, "rs0")
 
 		nss := []string{"nonexistent.*"}
-		err := r.selRestoreDBCleanup(ctx, nss)
+		err := r.selRestoreDBCleanup(ctx, nss, "rs0")
 		if err != nil {
 			t.Fatalf("selRestoreDBCleanup: %v", err)
 		}
@@ -541,13 +630,13 @@ func TestSelRestoreDBCleanup(t *testing.T) {
 	t.Run("skip database with different primary shard", func(t *testing.T) {
 		r, db := createCleanupRestoreTest(t, "rs0")
 
-		err := createConfigDatabasesDoc(t, "db", "rs1")
+		err := createConfigDatabasesDoc(t, "db", "rs0")
 		if err != nil {
 			t.Fatalf("create config.databases doc: %v", err)
 		}
 
 		nss := []string{"db.*"}
-		err = r.selRestoreDBCleanup(ctx, nss)
+		err = r.selRestoreDBCleanup(ctx, nss, "custom-shard")
 		if err != nil {
 			t.Fatalf("selRestoreDBCleanup: %v", err)
 		}
@@ -563,13 +652,13 @@ func TestSelRestoreDBCleanup(t *testing.T) {
 	t.Run("skip collection with different primary shard", func(t *testing.T) {
 		r, db := createCleanupRestoreTest(t, "rs0")
 
-		err := createConfigDatabasesDoc(t, "db", "rs1")
+		err := createConfigDatabasesDoc(t, "db", "rs0")
 		if err != nil {
 			t.Fatalf("create config.databases doc: %v", err)
 		}
 
 		nss := []string{"db.coll"}
-		err = r.selRestoreDBCleanup(ctx, nss)
+		err = r.selRestoreDBCleanup(ctx, nss, "custom-shard")
 		if err != nil {
 			t.Fatalf("selRestoreDBCleanup: %v", err)
 		}
@@ -595,7 +684,7 @@ func TestSelRestoreDBCleanup(t *testing.T) {
 		}
 
 		nss := []string{"db1.*", "db2.coll"}
-		err = r.selRestoreDBCleanup(ctx, nss)
+		err = r.selRestoreDBCleanup(ctx, nss, "rs0")
 		if err != nil {
 			t.Fatalf("selRestoreDBCleanup: %v", err)
 		}
@@ -627,7 +716,7 @@ func TestSelRestoreDBCleanup(t *testing.T) {
 		}
 
 		nss := []string{"db.*", "db.c"}
-		err = r.selRestoreDBCleanup(ctx, nss)
+		err = r.selRestoreDBCleanup(ctx, nss, "rs0")
 		if err != nil {
 			t.Fatalf("selRestoreDBCleanup: %v", err)
 		}
@@ -656,7 +745,7 @@ func TestSelRestoreDBCleanup(t *testing.T) {
 		}
 
 		nss := []string{"db1.*", "db2.*", "db1.c1", "db1.c2", "db2.c2"}
-		err = r.selRestoreDBCleanup(ctx, nss)
+		err = r.selRestoreDBCleanup(ctx, nss, "rs0")
 		if err != nil {
 			t.Fatalf("selRestoreDBCleanup: %v", err)
 		}
@@ -682,7 +771,7 @@ func TestSelRestoreDBCleanup(t *testing.T) {
 		}
 
 		nss := []string{"db1.c1", "db2.c1", "db1.*", "db2.*", "db1.c2", "db2.c2"}
-		err = r.selRestoreDBCleanup(ctx, nss)
+		err = r.selRestoreDBCleanup(ctx, nss, "rs0")
 		if err != nil {
 			t.Fatalf("selRestoreDBCleanup: %v", err)
 		}
@@ -699,16 +788,15 @@ func TestSelRestoreDBCleanup(t *testing.T) {
 func TestFullRestoreDBCleanup(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("drop single database", func(t *testing.T) {
+	t.Run("drop destination database with custom shard ID", func(t *testing.T) {
 		r, db := createCleanupRestoreTest(t, "rs0")
 
-		err := createConfigDatabasesDoc(t, "db1", "rs0")
+		err := createConfigDatabasesDoc(t, "destinationOnly", "custom-shard")
 		if err != nil {
 			t.Fatalf("create config.databases doc: %v", err)
 		}
 
-		bcp := &backup.BackupMeta{Name: "backup1"}
-		err = r.fullRestoreDBCleanup(ctx, bcp)
+		err = r.fullRestoreDBCleanup(ctx, "custom-shard")
 		if err != nil {
 			t.Fatalf("fullRestoreDBCleanup: %v", err)
 		}
@@ -716,8 +804,8 @@ func TestFullRestoreDBCleanup(t *testing.T) {
 		if len(db.dropDatabaseCalls) != 1 {
 			t.Fatalf("expected 1 dropDatabase call, got %d", len(db.dropDatabaseCalls))
 		}
-		if db.dropDatabaseCalls[0] != "db1" {
-			t.Fatalf("expected dropDatabase to be called with %q, got %q", "db", db.dropDatabaseCalls[0])
+		if db.dropDatabaseCalls[0] != "destinationOnly" {
+			t.Fatalf("expected dropDatabase to be called with %q, got %q", "destinationOnly", db.dropDatabaseCalls[0])
 		}
 	})
 
@@ -733,8 +821,7 @@ func TestFullRestoreDBCleanup(t *testing.T) {
 			t.Fatalf("create config.databases doc 2: %v", err)
 		}
 
-		bcp := &backup.BackupMeta{Name: "backup1"}
-		err = r.fullRestoreDBCleanup(ctx, bcp)
+		err = r.fullRestoreDBCleanup(ctx, "rs0")
 		if err != nil {
 			t.Fatalf("fullRestoreDBCleanup: %v", err)
 		}
@@ -753,8 +840,7 @@ func TestFullRestoreDBCleanup(t *testing.T) {
 	t.Run("skip database not in config.databases", func(t *testing.T) {
 		r, db := createCleanupRestoreTest(t, "rs0")
 
-		bcp := &backup.BackupMeta{Name: "backup1"}
-		err := r.fullRestoreDBCleanup(ctx, bcp)
+		err := r.fullRestoreDBCleanup(ctx, "rs0")
 		if err != nil {
 			t.Fatalf("fullRestoreDBCleanup: %v", err)
 		}
@@ -767,19 +853,65 @@ func TestFullRestoreDBCleanup(t *testing.T) {
 	t.Run("skip database with different primary shard", func(t *testing.T) {
 		r, db := createCleanupRestoreTest(t, "rs0")
 
-		err := createConfigDatabasesDoc(t, "db1", "rs1")
+		err := createConfigDatabasesDoc(t, "db1", "rs0")
 		if err != nil {
 			t.Fatalf("create config.databases doc: %v", err)
 		}
 
-		bcp := &backup.BackupMeta{Name: "backup1"}
-		err = r.fullRestoreDBCleanup(ctx, bcp)
+		err = r.fullRestoreDBCleanup(ctx, "custom-shard")
 		if err != nil {
 			t.Fatalf("fullRestoreDBCleanup: %v", err)
 		}
 
 		if len(db.dropDatabaseCalls) != 0 {
 			t.Fatalf("expected 0 dropDatabase calls, got %d", len(db.dropDatabaseCalls))
+		}
+	})
+}
+
+func TestSnapshotObjects(t *testing.T) {
+	t.Run("oplog chunks are in chronological order", func(t *testing.T) {
+		names := []string{
+			"20261112003335-23398.20261112003711-3.zst",
+			"20261112003711-3.20261112003810-10024.zst",
+			"20261112003810-10024.20261112003911-2.zst",
+			"20261112003911-2.20261112004010-47216.zst",
+			"20261112004010-47216.20261112004047-5.zst",
+		}
+		// rotate files to not have cronological order
+		listed := []storage.FileInfo{}
+		for _, i := range []int{3, 4, 0, 1, 2} {
+			listed = append(listed, storage.FileInfo{Name: names[i], Size: 1})
+		}
+
+		r := &Restore{
+			nodeInfo: &topo.NodeInfo{SetName: "rs0"},
+			bcpStg:   &mockBcpStg{files: listed},
+		}
+		bcp := &backup.BackupMeta{
+			PBMVersion: "2.17.0",
+			Replsets: []backup.BackupReplset{{
+				Name:      "rs0",
+				DumpName:  "bcp/rs0/dump",
+				OplogName: "bcp/rs0/oplog",
+			}},
+		}
+
+		_, chunks, err := r.snapshotObjects(bcp)
+		if err != nil {
+			t.Fatalf("snapshotObjects: %v", err)
+		}
+		if len(chunks) != len(names) {
+			t.Fatalf("want %d chunks, got=%d", len(names), len(chunks))
+		}
+		for i, c := range chunks {
+			want := "bcp/rs0/oplog/" + names[i]
+			if c.FName != want {
+				t.Errorf("chunk %d: want=%s, got=%s", i, want, c.FName)
+			}
+			if i > 0 && c.StartTS != chunks[i-1].EndTS {
+				t.Errorf("chunk %d: start_ts %v doesn't follow previous end_ts %v", i, c.StartTS, chunks[i-1].EndTS)
+			}
 		}
 	})
 }
@@ -795,7 +927,7 @@ func createCleanupRestoreTest(t *testing.T, setName string) (*Restore, *mockMDB)
 			SetName: setName,
 			Sharded: true,
 		},
-		nil, nil, 1, 1, config.DefaultRestoreIndexCommitQuorum)
+		version.MongoVersion{}, nil, nil, 1, 1, config.DefaultRestoreIndexCommitQuorum)
 	restore.log = pbmlog.DiscardEvent
 	restore.nodeInfo = &topo.NodeInfo{
 		SetName:           setName,
@@ -812,8 +944,6 @@ func createCleanupRestoreTest(t *testing.T, setName string) (*Restore, *mockMDB)
 		}{},
 	}
 	restore.db = dbMock
-
-	restore.bcpStg = &mockBcpStg{}
 
 	t.Cleanup(func() {
 		cleanupTestData(t)
@@ -889,7 +1019,9 @@ func (m *mockMDB) getConfigDatabasesDoc(
 	return m.mDB.getConfigDatabasesDoc(ctx, db)
 }
 
-type mockBcpStg struct{}
+type mockBcpStg struct {
+	files []storage.FileInfo
+}
 
 func (m *mockBcpStg) Type() storage.Type {
 	return storage.Filesystem
@@ -900,7 +1032,7 @@ func (m *mockBcpStg) Save(_ string, _ io.Reader, _ ...storage.Option) error {
 }
 
 func (m *mockBcpStg) List(_, _ string) ([]storage.FileInfo, error) {
-	return nil, nil
+	return slices.Clone(m.files), nil
 }
 
 func (m *mockBcpStg) Delete(_ string) error {

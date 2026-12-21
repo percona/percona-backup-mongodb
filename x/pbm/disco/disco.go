@@ -5,14 +5,12 @@ package disco
 
 import (
 	"context"
-	"errors"
-	"fmt"
-	"log"
-	"os"
 	"time"
 
 	"github.com/hashicorp/serf/serf"
+	"go.uber.org/zap"
 
+	"github.com/percona/percona-backup-mongodb/x/pbm/errors"
 	"github.com/percona/percona-backup-mongodb/x/pbm/status"
 )
 
@@ -29,6 +27,7 @@ type Config struct {
 
 // Discovery runs serf node and its membership event loop.
 type Discovery struct {
+	lg   *zap.Logger
 	serf *serf.Serf
 	sync chan<- status.StatusEvent
 	done chan struct{}
@@ -39,13 +38,13 @@ type Discovery struct {
 // channel for the status service. The caller owns shutdown via Stop().
 func Start(
 	ctx context.Context,
+	lg, serfLg *zap.Logger,
 	name string,
 	cfg Config,
 	sync chan<- status.StatusEvent,
 ) (*Discovery, error) {
-	// todo: improve
 	// buffered so a momentarily slow consumer can't block serf's dispatcher
-	eventCh := make(chan serf.Event, 64)
+	eventCh := make(chan serf.Event, status.DiscoChannelSize)
 
 	sc := serf.DefaultConfig()
 	sc.NodeName = name
@@ -54,14 +53,21 @@ func Start(
 	if cfg.SerfPort != 0 {
 		sc.MemberlistConfig.BindPort = cfg.SerfPort
 	}
-	sc.Logger = log.New(os.Stdout, "serf ", log.LstdFlags) // todo
+	serfStdLog := newSerfStdLog(serfLg.Named("serf"))
+	sc.Logger = serfStdLog
+	sc.MemberlistConfig.Logger = serfStdLog
 
 	s, err := serf.Create(sc)
 	if err != nil {
-		return nil, fmt.Errorf("create serf: %w", err)
+		return nil, errors.Wrap(err, "create serf")
 	}
 
-	d := &Discovery{serf: s, sync: sync, done: make(chan struct{})}
+	d := &Discovery{
+		lg:   lg.Named("discovery"),
+		serf: s,
+		sync: sync,
+		done: make(chan struct{}),
+	}
 	go d.eventLoop(ctx, eventCh)
 
 	if len(cfg.SerfJoin) > 0 {
@@ -79,10 +85,10 @@ func (d *Discovery) retryJoin(ctx context.Context, peers []string) {
 
 	for {
 		if _, err := d.serf.Join(peers, true); err != nil {
-			log.Printf("serf: join attempt failed (%v); retrying in %s", err, serfJoinInterval)
+			d.lg.Warn("join attempt failed, retrying", zap.Duration("retry_in", serfJoinInterval), zap.Error(err))
 		}
 		if n := len(d.serf.Members()); n > 1 {
-			log.Printf("serf: clustered with %d members", n)
+			d.lg.Info("clustered", zap.Int("members", n))
 			return
 		}
 
@@ -122,15 +128,21 @@ func (d *Discovery) eventLoop(ctx context.Context, eventCh <-chan serf.Event) {
 	}
 }
 
-func (d *Discovery) handleMemberEvent(ctx context.Context, me serf.MemberEvent) {
-	kind, alive, ok := classifyEvent(me.Type)
+func (d *Discovery) handleMemberEvent(ctx context.Context, mEvt serf.MemberEvent) {
+	kind, alive, ok := classifyEvent(mEvt.Type)
 	if !ok {
-		return // just ignore it for now, but improve it
+		d.lg.Warn("received invalid serf event",
+			zap.Stringer("type", mEvt.Type),
+			zap.Any("member-event", mEvt),
+		)
+		return
 	}
 
-	for _, m := range me.Members {
-		log.Printf("serf membership: %s name=%s addr=%s:%d",
-			me.Type, m.Name, m.Addr, m.Port)
+	for _, m := range mEvt.Members {
+		d.lg.Debug("member event",
+			zap.Stringer("type", mEvt.Type),
+			zap.Any("event", m),
+		)
 
 		ev := status.StatusEvent{
 			Kind:  kind,
@@ -145,7 +157,7 @@ func (d *Discovery) handleMemberEvent(ctx context.Context, me serf.MemberEvent) 
 
 		select {
 		case d.sync <- ev:
-			// todo: turn on logging here
+			// pass event one by one to status svc
 		case <-ctx.Done():
 			return
 		}
@@ -162,7 +174,6 @@ func classifyEvent(t serf.EventType) (kind status.EventKind, alive, ok bool) {
 	case serf.EventMemberFailed:
 		return status.MemberFailed, false, true
 	case serf.EventMemberLeave, serf.EventMemberReap:
-		// todo: improve this
 		return status.MemberGone, false, true
 	default:
 		return 0, false, false

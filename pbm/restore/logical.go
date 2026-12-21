@@ -15,6 +15,7 @@ import (
 	"github.com/mongodb/mongo-tools/mongorestore"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/percona/percona-backup-mongodb/pbm/archive"
 	"github.com/percona/percona-backup-mongodb/pbm/backup"
@@ -76,6 +77,7 @@ type Restore struct {
 	log  log.LogEvent
 	opid string
 
+	mongoVersion version.MongoVersion
 	indexCatalog *idx.Catalog
 
 	db mDBCl
@@ -118,6 +120,7 @@ func New(
 	leadConn connect.Client,
 	nodeConn *mongo.Client,
 	brief topo.NodeBrief,
+	mongoVersion version.MongoVersion,
 	cfg *config.Config,
 	rsMap map[string]string,
 	numParallelColls,
@@ -140,7 +143,8 @@ func New(
 		numParallelColls:          numParallelColls,
 		numInsertionWorkersPerCol: numInsertionWorkersPerCol,
 		indexCommitQuorum:         indexCommitQuorum,
-		indexCatalog:              idx.NewCatalog(&brief.Version),
+		mongoVersion:              mongoVersion,
+		indexCatalog:              idx.NewCatalog(&mongoVersion),
 	}
 }
 
@@ -337,24 +341,19 @@ func (r *Restore) Snapshot(
 		return err
 	}
 
+	err = r.checkSnapshotManifest(dump, bcp.PBMVersion)
+	if err != nil {
+		return err
+	}
+
 	err = r.toState(ctx, defs.StatusCleanupCluster, &defs.WaitActionStart)
 	if err != nil {
 		return err
 	}
 
-	// drop databases on the sharded cluster as part of cleanup phase, on each shard (not CSRS)
-	if r.nodeInfo.IsSharded() && !r.nodeInfo.IsConfigSrv() {
-		if util.IsSelective(nss) {
-			err = r.selRestoreDBCleanup(ctx, nss)
-			if err != nil {
-				return errors.Wrap(err, "selective restore cleanup")
-			}
-		} else {
-			err = r.fullRestoreDBCleanup(ctx, bcp)
-			if err != nil {
-				return errors.Wrap(err, "full restore cleanup")
-			}
-		}
+	err = r.cleanupDatabases(ctx, nss, cloneNS)
+	if err != nil {
+		return err
 	}
 
 	err = r.toState(ctx, defs.StatusRunning, nil)
@@ -384,7 +383,7 @@ func (r *Restore) Snapshot(
 		usersAndRoles: bool(usersAndRolesOpt),
 	}
 
-	err = r.applyOplog(ctx, oplogRanges, oplogOption)
+	err = r.applyOplog(ctx, bcp, oplogRanges, oplogOption)
 	if err != nil {
 		return err
 	}
@@ -511,24 +510,19 @@ func (r *Restore) PITR(
 		return err
 	}
 
+	err = r.checkSnapshotManifest(dump, bcp.PBMVersion)
+	if err != nil {
+		return err
+	}
+
 	err = r.toState(ctx, defs.StatusCleanupCluster, &defs.WaitActionStart)
 	if err != nil {
 		return err
 	}
 
-	// drop databases on the sharded cluster as part of cleanup phase, on each shard (not CSRS)
-	if r.nodeInfo.IsSharded() && !r.nodeInfo.IsConfigSrv() {
-		if util.IsSelective(nss) {
-			err = r.selRestoreDBCleanup(ctx, nss)
-			if err != nil {
-				return errors.Wrap(err, "selective restore cleanup")
-			}
-		} else {
-			err = r.fullRestoreDBCleanup(ctx, bcp)
-			if err != nil {
-				return errors.Wrap(err, "full restore cleanup")
-			}
-		}
+	err = r.cleanupDatabases(ctx, nss, cloneNS)
+	if err != nil {
+		return err
 	}
 
 	err = r.toState(ctx, defs.StatusRunning, nil)
@@ -559,7 +553,7 @@ func (r *Restore) PITR(
 		usersAndRoles: bool(usersAndRolesOpt),
 	}
 
-	err = r.applyOplog(ctx, oplogRanges, &oplogOption)
+	err = r.applyOplog(ctx, bcp, oplogRanges, &oplogOption)
 	if err != nil {
 		return err
 	}
@@ -641,7 +635,7 @@ func (r *Restore) ReplayOplog(ctx context.Context, cmd *ctrl.ReplayCmd, opid ctr
 		end:    &cmd.End,
 		unsafe: true,
 	}
-	err = r.applyOplog(ctx, oplogRanges, &oplogOption)
+	err = r.applyOplog(ctx, nil, oplogRanges, &oplogOption)
 	if err != nil {
 		return err
 	}
@@ -874,6 +868,9 @@ func (r *Restore) snapshotObjects(bcp *backup.BackupMeta) (string, []oplog.Oplog
 	if err != nil {
 		return "", nil, errors.Wrap(err, "failed to list oplog files")
 	}
+	// files will be already sorted by SplitMergeMiddleware,
+	// this is just additional protection in case if middleware is turned off in the future
+	sortChunksForReplay(files)
 
 	chunks := make([]oplog.OplogChunk, len(files))
 	for i := range files {
@@ -893,13 +890,27 @@ func (r *Restore) snapshotObjects(bcp *backup.BackupMeta) (string, []oplog.Oplog
 	return rsMeta.DumpName, chunks, nil
 }
 
+// sortChunksForReplay sorts backup oplog chunk files
+// in the order they must be replayed.
+// Chunk file names start with the chunk's start time,
+// so sorting by name gives chronological order.
+func sortChunksForReplay(files []storage.FileInfo) {
+	slices.SortFunc(files, func(a, b storage.FileInfo) int { return strings.Compare(a.Name, b.Name) })
+}
+
 func (r *Restore) checkSnapshot(ctx context.Context, bcp *backup.BackupMeta, nss []string) error {
 	if bcp.Status != defs.StatusDone {
 		return errors.Errorf("backup wasn't successful: status: %s, error: %s",
 			bcp.Status, bcp.Error())
 	}
 
-	if !version.CompatibleWith(version.Current().Version, version.BreakingChangesMap[bcp.Type]) {
+	if version.IsLegacyArchive(bcp.PBMVersion) {
+		if util.IsSelective(bcp.Namespaces) || util.IsSelective(nss) {
+			return errors.New("selective restore is not supported from legacy backup")
+		}
+	}
+
+	if !version.CompatibleWith(bcp.PBMVersion, version.BreakingChangesMap[bcp.Type]) {
 		return errors.Errorf("backup PBM v%s is incompatible with the running PBM v%s",
 			bcp.PBMVersion, version.Current().Version)
 	}
@@ -942,60 +953,127 @@ func (r *Restore) checkSnapshot(ctx context.Context, bcp *backup.BackupMeta, nss
 	return nil
 }
 
+// checkSnapshotManifest checks that the manifest can be read and parsed before cleanup.
+// Legacy archives do not have a separate manifest.
+func (r *Restore) checkSnapshotManifest(dump, pbmVersion string) error {
+	if version.IsLegacyArchive(pbmVersion) {
+		return nil
+	}
+
+	_, err := backup.ReadArchiveNamespaces(r.bcpStg, dump)
+	if err != nil {
+		return errors.Wrap(err, "validate snapshot manifest before cleanup")
+	}
+	return nil
+}
+
 func (r *Restore) toState(ctx context.Context, status defs.Status, wait *time.Duration) error {
 	r.log.Info("moving to state %s", status)
 	return toState(ctx, r.leadConn, status, r.name, r.nodeInfo, r.reconcileStatus, wait)
 }
 
-// fullRestoreDBCleanup drops all databases present in the backup.
-// Backup is specified with bcp parameter.
-// For each database present in the backup _shardsvrDropDatabase command
-// is used to drop the database from the config srv and all shards.
-func (r *Restore) fullRestoreDBCleanup(ctx context.Context, bcp *backup.BackupMeta) error {
-	dbsInBcp, err := r.getDBsFromBackup(bcp)
-	if err != nil {
-		return errors.Wrap(err, "get dbs from backup")
+// cleanupDatabases skips cloning and dedicated config servers, then dispatches
+// cleanup by namespace selection and topology.
+func (r *Restore) cleanupDatabases(ctx context.Context, nss []string, cloneNS snapshot.CloneNS) error {
+	if cloneNS.IsSpecified() {
+		return nil
 	}
 
-	// make cluster-wide drop for each db from the backup
-	for _, db := range dbsInBcp {
-		configDBDoc, err := r.db.getConfigDatabasesDoc(ctx, db)
+	if r.nodeInfo.IsConfigSrv() {
+		hasConfigShard, err := topo.HasConfigShard(ctx, r.leadConn)
 		if err != nil {
-			if errors.Is(err, mongo.ErrNoDocuments) {
-				continue
-			}
-			return errors.Wrapf(err, "get config.databases for %q", db)
+			return errors.Wrap(err, "check config-shard role")
 		}
+		if !hasConfigShard {
+			return nil
+		}
+	}
 
-		if configDBDoc.Primary != r.nodeInfo.SetName {
-			// this shard is not primary shard for this db, so ignore it
+	var err error
+
+	if util.IsSelective(nss) {
+		if r.nodeInfo.IsSharded() {
+			err = r.selRestoreShardedCleanup(ctx, nss)
+		} else {
+			err = r.selRestoreRSCleanup(ctx, nss)
+		}
+		if err != nil {
+			return errors.Wrap(err, "selective restore cleanup")
+		}
+		return nil
+	}
+
+	if r.nodeInfo.IsSharded() {
+		err = r.fullRestoreShardedCleanup(ctx)
+	} else {
+		err = r.fullRestoreRSCleanup(ctx)
+	}
+	if err != nil {
+		return errors.Wrap(err, "full restore cleanup")
+	}
+	return nil
+}
+
+// selRestoreRSCleanup drops selected databases and collections by name.
+func (r *Restore) selRestoreRSCleanup(ctx context.Context, nss []string) error {
+	droppedDBs := make(map[string]bool)
+	for _, ns := range nss {
+		db, coll := util.ParseNS(ns)
+		if db == "" {
+			continue
+		}
+		if db == defs.DB || db == defs.ConfigDB || db == "local" {
+			continue
+		}
+		if droppedDBs[db] {
 			continue
 		}
 
-		err = r.db.runCmdShardsvrDropDatabase(ctx, db, configDBDoc)
-		if err != nil {
-			return errors.Wrap(err, "run cmd")
+		database := r.nodeConn.Database(db)
+		if coll == "" {
+			err := database.Drop(ctx)
+			if err != nil {
+				return errors.Wrapf(err, "drop database %q", db)
+			}
+			droppedDBs[db] = true
+			r.log.Debug("drop db: %q", db)
+		} else {
+			err := database.Collection(coll).Drop(ctx)
+			if err != nil {
+				return errors.Wrapf(err, "drop collection %q", ns)
+			}
+			r.log.Debug("drop ns: %q", ns)
 		}
-		r.log.Debug("drop %q", db)
 	}
 
 	return nil
 }
 
-// selRestoreDBCleanup drops all databases and/or collections specified in
-// selective restore namespaces.
-// For each namespace listed within selective restore _shardsvrDropDatabase or
-// _shardsvrDropCollection is used for the purpose of clister-wide cleanup.
-func (r *Restore) selRestoreDBCleanup(ctx context.Context, nss []string) error {
-	droppedDBs := []string{}
+// selRestoreShardedCleanup resolves this shard and cleans selected namespaces it owns.
+func (r *Restore) selRestoreShardedCleanup(ctx context.Context, nss []string) error {
+	shardID, err := r.getShardID(ctx)
+	if err != nil {
+		return errors.Wrap(err, "resolve destination shard ID")
+	}
+	err = r.selRestoreDBCleanup(ctx, nss, shardID)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+// selRestoreDBCleanup drops selected databases and collections owned by shardID cluster-wide.
+func (r *Restore) selRestoreDBCleanup(ctx context.Context, nss []string, shardID string) error {
+	droppedDBs := make(map[string]bool)
 	for _, ns := range nss {
 		db, coll := util.ParseNS(ns)
-		if db == "" || db == defs.DB || db == defs.ConfigDB {
-			// not allowed dbs for sel restore
+		if db == "" {
 			continue
 		}
-		if slices.Contains(droppedDBs, db) {
-			// db is already dropped
+		if db == defs.DB || db == defs.ConfigDB || db == "local" {
+			continue
+		}
+		if droppedDBs[db] {
 			continue
 		}
 
@@ -1007,24 +1085,22 @@ func (r *Restore) selRestoreDBCleanup(ctx context.Context, nss []string) error {
 			return errors.Wrapf(err, "get config.databases doc for %q", db)
 		}
 
-		if configDBDoc.Primary != r.nodeInfo.SetName {
+		if configDBDoc.Primary != shardID {
 			// this shard is not primary shard for this db, so ignore it
 			continue
 		}
 
 		if coll == "" {
-			// do db cleanup
 			err = r.db.runCmdShardsvrDropDatabase(ctx, db, configDBDoc)
 			if err != nil {
-				return errors.Wrapf(err, "db cleanup %s", db)
+				return errors.Wrapf(err, "drop database %q", db)
 			}
-			droppedDBs = append(droppedDBs, db)
+			droppedDBs[db] = true
 			r.log.Debug("drop db: %q", db)
 		} else {
-			// do collection cleanup
 			err = r.db.runCmdShardsvrDropCollection(ctx, db, coll, configDBDoc)
 			if err != nil {
-				return errors.Wrapf(err, "collection cleanup %s", ns)
+				return errors.Wrapf(err, "drop collection %q", ns)
 			}
 			r.log.Debug("drop ns: %q", ns)
 		}
@@ -1033,32 +1109,71 @@ func (r *Restore) selRestoreDBCleanup(ctx context.Context, nss []string) error {
 	return nil
 }
 
-// getDBsFromBackup returns all databases present in backup metadata file
-// for each replicaset.
-func (r *Restore) getDBsFromBackup(bcp *backup.BackupMeta) ([]string, error) {
-	rsName := util.MakeReverseRSMapFunc(r.rsMap)(r.brief.SetName)
-	filepath := path.Join(bcp.Name, rsName, archive.MetaFile)
-	rdr, err := r.bcpStg.SourceReader(filepath)
+// fullRestoreRSCleanup drops all destination user databases on a non-sharded replica set.
+func (r *Restore) fullRestoreRSCleanup(ctx context.Context) error {
+	filter := bson.D{{"name", bson.D{{"$nin", bson.A{defs.DB, defs.ConfigDB, "local"}}}}}
+	dbs, err := r.nodeConn.ListDatabaseNames(ctx, filter,
+		options.ListDatabases().SetAuthorizedDatabases(false))
 	if err != nil {
-		return nil, errors.Wrap(err, "read metadata file")
+		return errors.Wrap(err, "get destination databases")
 	}
-	defer rdr.Close()
 
-	meta, err := archive.ReadMetadata(rdr)
+	for _, db := range dbs {
+		err = r.nodeConn.Database(db).Drop(ctx)
+		if err != nil {
+			return errors.Wrapf(err, "drop database %q", db)
+		}
+		r.log.Debug("drop %q", db)
+	}
+
+	return nil
+}
+
+// fullRestoreShardedCleanup resolves this shard and drops its assigned user databases.
+func (r *Restore) fullRestoreShardedCleanup(ctx context.Context) error {
+	shardID, err := r.getShardID(ctx)
 	if err != nil {
-		return nil, errors.Wrap(err, "get metadata")
+		return errors.Wrap(err, "resolve destination shard ID")
+	}
+	err = r.fullRestoreDBCleanup(ctx, shardID)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+// fullRestoreDBCleanup drops destination user databases owned by shardID cluster-wide.
+func (r *Restore) fullRestoreDBCleanup(ctx context.Context, shardID string) error {
+	dbs, err := getConfigDatabasesForShard(ctx, r.leadConn, shardID)
+	if err != nil {
+		return errors.Wrap(err, "get destination databases")
 	}
 
-	uniqueDbs := map[string]bool{}
-	for _, ns := range meta.Namespaces {
-		uniqueDbs[ns.Database] = true
-	}
-	dbs := []string{}
-	for db := range uniqueDbs {
-		dbs = append(dbs, db)
+	for i := range dbs {
+		db := &dbs[i]
+		err = r.db.runCmdShardsvrDropDatabase(ctx, db.ID, db)
+		if err != nil {
+			return errors.Wrapf(err, "drop database %q", db.ID)
+		}
+		r.log.Debug("drop %q", db.ID)
 	}
 
-	return dbs, nil
+	return nil
+}
+
+// getShardID resolves this replica set against the live destination topology.
+func (r *Restore) getShardID(ctx context.Context) (string, error) {
+	shards, err := topo.ClusterMembers(ctx, r.leadConn.MongoClient())
+	if err != nil {
+		return "", errors.Wrap(err, "get cluster members")
+	}
+	for _, shard := range shards {
+		if shard.RS == r.nodeInfo.SetName {
+			return shard.ID, nil
+		}
+	}
+
+	return "", errors.Errorf("replica set %q not found in destination cluster", r.nodeInfo.SetName)
 }
 
 func (r *Restore) RunSnapshot(
@@ -1070,10 +1185,6 @@ func (r *Restore) RunSnapshot(
 	usersAndRolesOpt restoreUsersAndRolesOption,
 ) (string, error) {
 	if version.IsLegacyArchive(bcp.PBMVersion) {
-		if util.IsSelective(bcp.Namespaces) || util.IsSelective(nss) {
-			return "", errors.New("selective restore is not supported from legacy backup")
-		}
-
 		return "", r.restoreLegacyArchive(ctx, dump, bcp)
 	}
 
@@ -1226,7 +1337,7 @@ func (r *Restore) checkForCompatibility(
 	}
 
 	isConfigShard := false
-	if r.brief.ConfigSvr && r.brief.Version.IsConfigShardSupported() {
+	if r.brief.ConfigSvr && r.mongoVersion.IsConfigShardSupported() {
 		var err error
 		isConfigShard, err = topo.HasConfigShard(ctx, r.leadConn)
 		if err != nil {
@@ -1561,11 +1672,24 @@ func (r *Restore) getcommittedTxn(ctx context.Context) (map[string]bson.Timestam
 	return txn, nil
 }
 
-func (r *Restore) applyOplog(ctx context.Context, ranges []oplogRange, options *applyOplogOption) error {
+func (r *Restore) applyOplog(
+	ctx context.Context,
+	bcp *backup.BackupMeta,
+	ranges []oplogRange,
+	options *applyOplogOption,
+) error {
 	mgoV, err := version.GetMongoVersion(ctx, r.nodeConn)
 	if err != nil || len(mgoV.Version) < 1 {
 		return errors.Wrap(err, "define mongo version")
 	}
+
+	if bcp != nil && r.nodeInfo.IsConfigSrv() && util.IsSelective(options.nss) {
+		options.catalog, err = r.readCatalogCollections(bcp)
+		if err != nil {
+			return errors.Wrap(err, "read catalog collections for oplog replay")
+		}
+	}
+
 	stat := phys.RestoreShardStat{}
 	partial, err := applyOplog(ctx,
 		r.nodeConn,

@@ -2,76 +2,79 @@ package pbm
 
 import (
 	"context"
-	"fmt"
-	"log"
+
+	"go.uber.org/zap"
 
 	"github.com/percona/percona-backup-mongodb/x/pbm/backup"
 	"github.com/percona/percona-backup-mongodb/x/pbm/config"
 	"github.com/percona/percona-backup-mongodb/x/pbm/connect"
 	"github.com/percona/percona-backup-mongodb/x/pbm/disco"
+	"github.com/percona/percona-backup-mongodb/x/pbm/errors"
 	"github.com/percona/percona-backup-mongodb/x/pbm/etcd"
 	"github.com/percona/percona-backup-mongodb/x/pbm/status"
 	"github.com/percona/percona-backup-mongodb/x/pbm/task"
 )
 
 // RunWorkerAgent starts the worker agent: it performs backup/restore work.
-func RunWorkerAgent(ctx context.Context, cfg *WorkerAgentConfig) error {
-	nodeConn, err := connect.ConnectDirect(ctx, cfg.MongoURI)
+func RunWorkerAgent(
+	ctx context.Context,
+	lg, etcdLg, serfLg *zap.Logger,
+	cfg *WorkerAgentConfig,
+) error {
+	ac, err := connect.ConnectAgent(ctx, lg, cfg.MongoURI, cfg.Name)
 	if err != nil {
-		return fmt.Errorf("connect local mongod: %w", err)
+		return errors.Wrap(err, "resolve agent")
 	}
-	defer connect.Disconnect(nodeConn)
+	defer ac.Disconnect(context.Background(), lg)
 
-	leadConn, err := connect.Connect(ctx, cfg.MongoURI, "pbmx-agent")
+	lg = lg.With(zap.String("agent", ac.Name))
+
+	statusSvc := status.NewForWorkerAgent(lg, ac.Name, ac.NodeConn)
+
+	d, err := disco.Start(ctx, lg, serfLg, ac.Name, cfg.Config, statusSvc.DiscoSync())
 	if err != nil {
-		return fmt.Errorf("connect cluster leader: %w", err)
-	}
-	defer leadConn.Disconnect(ctx)
-
-	statusSvc := status.NewForWorkerAgent(cfg.Name, nodeConn)
-
-	d, err := disco.Start(ctx, cfg.Name, cfg.Config, statusSvc.DiscoSync())
-	if err != nil {
-		return fmt.Errorf("start pbm cluster: %w", err)
+		return errors.Wrap(err, "start pbm cluster")
 	}
 	defer func() {
 		if err := d.Stop(); err != nil {
-			log.Printf("serf shutdown: %v", err)
+			lg.Warn("serf shutdown", zap.Error(err))
 		}
 	}()
-	log.Printf("agent: %s added to PBM cluster", cfg.Name)
+	lg.Info("added to PBM cluster")
 
-	statusSvc.SetPublisher(d)
-	go statusSvc.Run(ctx)
-
-	ccDB, err := etcd.NewClient(cfg.EtcdEndpoints)
+	ccDB, err := etcd.NewClient(etcdLg, cfg.EtcdEndpoints)
 	if err != nil {
-		return fmt.Errorf("connect control state: %w", err)
+		return errors.Wrap(err, "connect control state")
 	}
 	defer ccDB.Close()
 
+	statusSvc.SetPublisher(d)
+	statusSvc.SetRepo(status.NewRepo(ccDB))
+	go statusSvc.Run(ctx)
+
 	backupRepo := backup.New(ccDB)
-	configSvc := config.New(ccDB, backup.NewStorageResyncer(backupRepo))
+	configSvc := config.New(ccDB, backup.NewStorageResyncer(lg, backupRepo))
 	physSvc := backup.NewPhysSvc(
+		lg,
 		ccDB,
 		backupRepo,
-		nodeConn,
-		leadConn,
+		ac.NodeConn,
+		ac.LeadConn,
 		statusSvc,
 		configSvc,
-		cfg.Name,
-		task.NewComposer(ccDB, task.NewScheduler(statusSvc, configSvc)),
+		ac.Name,
+		task.NewComposer(lg, ccDB, task.NewScheduler(statusSvc, configSvc)),
 	)
-	inbox := task.NewInbox(ccDB, cfg.Name, physSvc)
+	inbox := task.NewInbox(lg, ccDB, ac.Name, physSvc)
 	go func() {
-		log.Printf("run inbox for agent: %s", cfg.Name)
+		lg.Info("run inbox")
 		if err := inbox.Run(ctx); err != nil {
-			log.Printf("agent: task inbox: %v", err)
+			lg.Info("task inbox stopped", zap.Error(err))
 		}
 	}()
 
 	<-ctx.Done()
 
-	log.Printf("agent: %s is shutdown", cfg.Name)
+	lg.Info("agent is shutdown")
 	return nil
 }

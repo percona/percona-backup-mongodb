@@ -23,10 +23,11 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 	"github.com/mongodb/mongo-tools/common"
 	"github.com/mongodb/mongo-tools/common/log"
 	"github.com/mongodb/mongo-tools/common/options"
+	"github.com/mongodb/mongo-tools/common/util"
 	"github.com/youmark/pkcs8"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	mopt "go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -34,6 +35,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 	"go.mongodb.org/mongo-driver/v2/tag"
+	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/topology"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/xoptions"
 )
 
@@ -71,6 +73,12 @@ var ignorableWriteErrorCodes = mapset.NewSet(
 const (
 	continueThroughErrorFormat = "continuing through error: %v"
 )
+
+func init() {
+	// This allows us to connect to 4.2 clusters with the latest Go driver.
+	topology.SupportedWireVersions.Min = 8
+	topology.MinSupportedMongoDBVersion = "4.2"
+}
 
 // Used to manage database sessions.
 type SessionProvider struct {
@@ -116,7 +124,11 @@ func NewSessionProvider(opts options.ToolOptions) (*SessionProvider, error) {
 	}
 	err = client.Ping(context.Background(), nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to connect to %s: %v", opts.ParsedConnString(), err)
+		return nil, fmt.Errorf(
+			"failed to connect to %s: %v",
+			util.SanitizeURI(opts.ConnectionString),
+			util.SanitizeURIError(err, opts.ConnectionString),
+		)
 	}
 
 	// create the provider
@@ -515,54 +527,9 @@ func configureClient(opts options.ToolOptions) (*mongo.Client, error) {
 	}
 
 	if opts.SSL != nil && opts.UseSSL {
-		// Error on unsupported features
-		if opts.SSLFipsMode {
-			return nil, fmt.Errorf("FIPS mode not supported")
-		}
-		if opts.SSLCRLFile != "" {
-			return nil, fmt.Errorf("CRL files are not supported on this platform")
-		}
-
-		// #nosec G402 -- We intentionally allow known-insecure TLS options when certain CLI flags
-		// are set. These are `--tlsInsecure`, `--sslAllowInvalidCertificates`, and
-		// `--sslAllowInvalidHostnames`. When these are not set, we use secure TLS settings.
-		tlsConfig := &tls.Config{
-			MinVersion: tls.VersionTLS12, // for compat back to MongoDB 4.2
-		}
-		if opts.SSLAllowInvalidCert || opts.SSLAllowInvalidHost || opts.TLSInsecure {
-			tlsConfig.InsecureSkipVerify = true
-		}
-
-		var x509Subject string
-		keyPasswd := opts.SSLPEMKeyPassword
-		var err error
-		if cs.SSLClientCertificateKeyPasswordSet && cs.SSLClientCertificateKeyPassword != nil {
-			keyPasswd = cs.SSLClientCertificateKeyPassword()
-		}
-		if cs.SSLClientCertificateKeyFileSet {
-			x509Subject, err = addClientCertFromFile(
-				tlsConfig,
-				cs.SSLClientCertificateKeyFile,
-				keyPasswd,
-			)
-		} else if cs.SSLCertificateFileSet || cs.SSLPrivateKeyFileSet {
-			x509Subject, err = addClientCertFromSeparateFiles(
-				tlsConfig,
-				cs.SSLCertificateFile,
-				cs.SSLPrivateKeyFile,
-				keyPasswd,
-			)
-		}
+		tlsConfig, x509Subject, err := buildTLSConfig(&opts)
 		if err != nil {
-			return nil, fmt.Errorf(
-				"error configuring client, can't load client certificate: %v",
-				err,
-			)
-		}
-		if opts.SSLCAFile != "" {
-			if err := addCACertsFromFile(tlsConfig, opts.SSLCAFile); err != nil {
-				return nil, fmt.Errorf("error configuring client, can't load CA file: %v", err)
-			}
+			return nil, err
 		}
 
 		// If a username wasn't specified for x509, add one from the certificate.
@@ -581,6 +548,69 @@ func configureClient(opts options.ToolOptions) (*mongo.Client, error) {
 	}
 
 	return mongo.Connect(clientopt)
+}
+
+// buildTLSConfig assembles the tls.Config the tools connect with from the SSL/TLS options and the
+// parsed connection string. It returns the config and, when a client certificate was loaded, that
+// certificate's subject.
+//
+// With no --sslCAFile the RootCAs field is left nil, so the Go runtime verifies the server against
+// the platform trust store. Server certificates are verified unless one of the insecure options is
+// set.
+func buildTLSConfig(opts *options.ToolOptions) (*tls.Config, string, error) {
+	// Error on unsupported features
+	if opts.SSLFipsMode {
+		return nil, "", fmt.Errorf("FIPS mode not supported")
+	}
+	if opts.SSLCRLFile != "" {
+		return nil, "", fmt.Errorf("CRL files are not supported on this platform")
+	}
+
+	cs := opts.ParsedConnString()
+
+	tlsConfig := &tls.Config{
+		MinVersion: tls.VersionTLS12, // for compat back to MongoDB 4.2
+	}
+	if opts.SSLAllowInvalidCert || opts.SSLAllowInvalidHost || opts.TLSInsecure {
+		// #nosec G402 -- We intentionally allow known-insecure TLS options when certain CLI flags
+		// are set. These are `--tlsInsecure`, `--sslAllowInvalidCertificates`, and
+		// `--sslAllowInvalidHostnames`. When these are not set, we use secure TLS settings.
+		tlsConfig.InsecureSkipVerify = true
+	}
+
+	var x509Subject string
+	keyPasswd := opts.SSLPEMKeyPassword
+	var err error
+	if cs.SSLClientCertificateKeyPasswordSet && cs.SSLClientCertificateKeyPassword != nil {
+		keyPasswd = cs.SSLClientCertificateKeyPassword()
+	}
+	if cs.SSLClientCertificateKeyFileSet {
+		x509Subject, err = addClientCertFromFile(
+			tlsConfig,
+			cs.SSLClientCertificateKeyFile,
+			keyPasswd,
+		)
+	} else if cs.SSLCertificateFileSet || cs.SSLPrivateKeyFileSet {
+		x509Subject, err = addClientCertFromSeparateFiles(
+			tlsConfig,
+			cs.SSLCertificateFile,
+			cs.SSLPrivateKeyFile,
+			keyPasswd,
+		)
+	}
+	if err != nil {
+		return nil, "", fmt.Errorf(
+			"error configuring client, can't load client certificate: %v",
+			err,
+		)
+	}
+	if opts.SSLCAFile != "" {
+		if err := addCACertsFromFile(tlsConfig, opts.SSLCAFile); err != nil {
+			return nil, "", fmt.Errorf("error configuring client, can't load CA file: %v", err)
+		}
+	}
+
+	return tlsConfig, x509Subject, nil
 }
 
 // FilterError determines whether an error needs to be propagated back to the user or can be continued through. If an
@@ -613,8 +643,7 @@ func CanIgnoreError(err error) bool {
 		return true
 	}
 
-	var mongoErr mongo.ServerError
-	if errors.As(err, &mongoErr) {
+	if mongoErr, ok := errors.AsType[mongo.ServerError](err); ok {
 		for code := range ignorableWriteErrorCodes.Iter() {
 			if mongoErr.HasErrorCode(code) {
 				return true

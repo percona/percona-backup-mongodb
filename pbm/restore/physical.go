@@ -59,7 +59,6 @@ const (
 
 	tryConnCount      = 5
 	tryConnTimeout    = 5 * time.Minute
-	mongodLockTimeout = 30 * time.Minute
 	mongodPortTimeout = 5 * time.Minute
 
 	internalMongodLog = "pbm.restore.log"
@@ -133,6 +132,13 @@ type PhysRestore struct {
 	bufSize         int
 
 	numParallelFiles int
+
+	// PITR time for native replay; the snapshot itself is restored to restoreTS
+	nativePITR bson.Timestamp
+	// PITR chunks reaching nativePITR, from the chunks metadata
+	nativePITRChunks []oplog.OplogChunk
+	// mongod supports allowDocumentsGreaterThanMaxUserSize (7.0.6+)
+	nativeBigDocs bool
 }
 
 func NewPhysical(
@@ -467,7 +473,7 @@ func (r *PhysRestore) flush(ctx context.Context) error {
 	}
 
 	r.log.Debug("waiting for the node to shutdown")
-	err = waitMgoShutdown(r.dbpath)
+	err = waitMgoShutdown(r.dbpath, r.mongodShutdownTimeout())
 	if err != nil {
 		return errors.Wrap(err, "shutdown")
 	}
@@ -659,13 +665,23 @@ func isNonRecoverableShutdownErr(err error) bool {
 	return false
 }
 
+// mongodShutdownTimeout returns configured (restore.timeouts.mongodShutdown)
+// or default timeout to wait for mongod shutdown.
+func (r *PhysRestore) mongodShutdownTimeout() time.Duration {
+	if r.confOpts == nil {
+		return config.DefaultMongodShutdownTimeout
+	}
+
+	return r.confOpts.Timeouts.MongodShutdown()
+}
+
 // waitMgoShutdown waits until mongod releases mongod.lock file within dbpath dir.
 // In case of timeout or unexpected error it'll return error.
-func waitMgoShutdown(dbpath string) error {
+func waitMgoShutdown(dbpath string, timeout time.Duration) error {
 	tk := time.NewTicker(time.Second)
 	defer tk.Stop()
 
-	to := time.After(mongodLockTimeout)
+	to := time.After(timeout)
 
 	for {
 		select {
@@ -680,7 +696,10 @@ func waitMgoShutdown(dbpath string) error {
 			}
 
 		case <-to:
-			return errors.Errorf("timeout during waiting for lock file %s", path.Join(dbpath, mongofslock))
+			return errors.Errorf("timeout (%s) during waiting for lock file %s",
+				timeout,
+				path.Join(dbpath, mongofslock),
+			)
 		}
 	}
 }
@@ -1263,6 +1282,30 @@ func (r *PhysRestore) Snapshot(
 		meta.Type = r.bcp.Type
 	}
 
+	if !cmd.NativePITR.IsZero() {
+		switch {
+		case !cmd.External:
+			return errors.New("native pitr requires an external restore")
+		case !cmd.ExtTS.IsZero():
+			return errors.New("native pitr can't be used with --ts")
+		case cmd.Exit:
+			return errors.New("native pitr can't be used with --exit")
+		case r.nodeInfo.IsSharded():
+			return errors.New("native pitr is supported for non-sharded replica sets only")
+		}
+		// the snapshot is restored to its own restore time, and PITR is
+		// applied from there up to this time
+		r.nativePITR = cmd.NativePITR
+		mv, err := version.GetMongoVersion(ctx, r.node)
+		if err != nil {
+			return errors.Wrap(err, "native pitr: get mongod version")
+		}
+		r.nativeBigDocs = nativeBigDocsSupported(mv.Version)
+		if err = r.nativePITRPreflight(ctx); err != nil {
+			return err
+		}
+	}
+
 	var oplogRanges []oplogRange
 	if !pitr.IsZero() {
 		pitrStg, err := r.newStorage()
@@ -1496,7 +1539,14 @@ func (r *PhysRestore) patchSysData(
 		return errors.Wrap(err, "recover oplog as standalone")
 	}
 
-	if !pitr.IsZero() {
+	switch {
+	case !r.nativePITR.IsZero():
+		l.Info("replaying PITR natively")
+		err = r.replayNativePITR()
+		if err != nil {
+			return errors.Wrap(err, "replay pitr oplog natively")
+		}
+	case !pitr.IsZero():
 		l.Info("replaying PITR")
 		err = r.replayPITROnStandalone(r.bcp.LastWriteTS, pitr, oplogRanges, stats)
 		if err != nil {
@@ -1911,11 +1961,12 @@ func (r *PhysRestore) prepareData() error {
 }
 
 func (r *PhysRestore) shutdown(c *mongo.Client) error {
-	err := shutdownImpl(c, r.dbpath, false, r.tmpPort)
+	timeout := r.mongodShutdownTimeout()
+	err := shutdownImpl(c, r.dbpath, false, r.tmpPort, timeout)
 	if err != nil {
 		if strings.Contains(err.Error(), "ConflictingOperationInProgress") {
 			r.log.Warning("try force shutdown. reason: %v", err)
-			err = shutdownImpl(c, r.dbpath, true, r.tmpPort)
+			err = shutdownImpl(c, r.dbpath, true, r.tmpPort, timeout)
 			return errors.Wrap(err, "force shutdown mongo")
 		}
 
@@ -1925,7 +1976,7 @@ func (r *PhysRestore) shutdown(c *mongo.Client) error {
 	return nil
 }
 
-func shutdownImpl(c *mongo.Client, dbpath string, force bool, port int) error {
+func shutdownImpl(c *mongo.Client, dbpath string, force bool, port int, timeout time.Duration) error {
 	res := c.Database("admin").RunCommand(context.TODO(),
 		bson.D{{"shutdown", 1}, {"force", force}})
 	err := res.Err()
@@ -1933,7 +1984,7 @@ func shutdownImpl(c *mongo.Client, dbpath string, force bool, port int) error {
 		return errors.Wrapf(err, "run shutdown (force: %v)", force)
 	}
 
-	err = waitMgoShutdown(dbpath)
+	err = waitMgoShutdown(dbpath, timeout)
 	if err != nil {
 		return errors.Wrap(err, "wait mongod shutdown")
 	}
@@ -3214,6 +3265,10 @@ type extDump struct {
 
 	RestoreMeta *RestoreMeta
 	LogOrdinal  int
+
+	NativePITR       bson.Timestamp     `json:",omitzero"`
+	NativePITRChunks []oplog.OplogChunk `json:",omitempty"`
+	NativeBigDocs    bool               `json:",omitempty"`
 }
 
 // extDumpFromPhysRestore creates external restore dump file on the storage.
@@ -3247,6 +3302,9 @@ func (r *PhysRestore) extDumpFromPhysRestore(restoreMeta *RestoreMeta) error {
 		RSMap:              r.rsMap,
 		RestoreMeta:        restoreMeta,
 		LogOrdinal:         logOrdinal,
+		NativePITR:         r.nativePITR,
+		NativePITRChunks:   r.nativePITRChunks,
+		NativeBigDocs:      r.nativeBigDocs,
 	})
 	if err != nil {
 		return errors.Wrap(err, "marshal external dump state")
@@ -3417,6 +3475,9 @@ func physRestoreFromExtDump(
 		syncPathShards:     extDump.SyncPathShards,
 		syncPathDataShards: extDump.SyncPathDataShards,
 		rsMap:              extDump.RSMap,
+		nativePITR:         extDump.NativePITR,
+		nativePITRChunks:   extDump.NativePITRChunks,
+		nativeBigDocs:      extDump.NativeBigDocs,
 	}
 	restoreMeta := extDump.RestoreMeta
 
