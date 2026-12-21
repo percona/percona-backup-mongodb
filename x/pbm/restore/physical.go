@@ -277,16 +277,14 @@ func (r *PhysRestore) Run(
 	}
 
 	meta := &RestoreMeta{
-		Type:     defs.PhysicalBackup,
-		Name:     r.name,
-		Backup:   opts.BackupName,
-		StartTS:  time.Now().Unix(),
-		Status:   defs.StatusInit,
-		Replsets: []RestoreReplset{{Name: r.nodeInfo.Me}},
+		Type:      defs.PhysicalBackup,
+		Name:      r.name,
+		Backup:    opts.BackupName,
+		StartTime: time.Now().Unix(),
+		Status:    StatusInProgress,
+		Replsets:  []RestoreReplset{{Name: r.nodeInfo.Me}},
 	}
-	if r.nodeInfo.IsClusterLeader() {
-		meta.Leader = r.nodeInfo.Me + "/" + r.rsConf.ID
-	}
+	_ = meta
 
 	// todo: cleandup, status handling, and closing logic
 	// var progress nodeStatus
