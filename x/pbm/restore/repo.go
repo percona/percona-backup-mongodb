@@ -20,6 +20,8 @@ var (
 	ErrConflict      = errors.New("restore meta conflict")
 	ErrNoRSName      = errors.New("replset name is empty")
 	ErrRSNotFound    = errors.New("replset not found in restore")
+	ErrNoNodeName    = errors.New("node name is empty")
+	ErrNodeNotFound  = errors.New("node not found in replset")
 )
 
 const (
@@ -216,6 +218,107 @@ func (r *Repo) SetRSDone(ctx context.Context, name, rsName string) error {
 	})
 
 	return err
+}
+
+// UpdateNodeMeta adds or replaces the node.
+func (r *Repo) UpdateNodeMeta(
+	ctx context.Context,
+	name, rsName string,
+	node *RestoreNode,
+) error {
+	if rsName == "" {
+		return ErrNoRSName
+	}
+	if node == nil || node.Name == "" {
+		return ErrNoNodeName
+	}
+
+	_, err := r.modify(ctx, name, func(meta *RestoreMeta) error {
+		rs, err := findRS(meta, rsName)
+		if err != nil {
+			return err
+		}
+
+		for i := range rs.Nodes {
+			if rs.Nodes[i].Name == node.Name {
+				rs.Nodes[i] = *node
+				return nil
+			}
+		}
+		rs.Nodes = append(rs.Nodes, *node)
+
+		return nil
+	})
+
+	return err
+}
+
+// SetNodeError sets on the node entry the error status and message.
+func (r *Repo) SetNodeError(
+	ctx context.Context,
+	name, rsName, nodeName string,
+	cause error,
+) error {
+	msg := ""
+	if cause != nil {
+		msg = cause.Error()
+	}
+
+	return r.modifyNode(ctx, name, rsName, nodeName, func(node *RestoreNode) {
+		node.Error = msg
+		node.Status = StatusError
+	})
+}
+
+// SetNodeDone moves the node entry to the done status.
+func (r *Repo) SetNodeDone(ctx context.Context, name, rsName, nodeName string) error {
+	return r.modifyNode(ctx, name, rsName, nodeName, func(node *RestoreNode) {
+		node.Status = StatusDone
+	})
+}
+
+// modifyNode applies fn to the nodeName entry of the rsName section and writes
+// the result back.
+func (r *Repo) modifyNode(
+	ctx context.Context,
+	name, rsName, nodeName string,
+	fn func(*RestoreNode),
+) error {
+	if rsName == "" {
+		return ErrNoRSName
+	}
+	if nodeName == "" {
+		return ErrNoNodeName
+	}
+
+	_, err := r.modify(ctx, name, func(meta *RestoreMeta) error {
+		rs, err := findRS(meta, rsName)
+		if err != nil {
+			return err
+		}
+
+		for i := range rs.Nodes {
+			if rs.Nodes[i].Name == nodeName {
+				fn(&rs.Nodes[i])
+				return nil
+			}
+		}
+
+		return ErrNodeNotFound
+	})
+
+	return err
+}
+
+// findRS returns the rsName section of meta, to be modified in place.
+func findRS(meta *RestoreMeta, rsName string) (*RestoreReplset, error) {
+	for i := range meta.Replsets {
+		if meta.Replsets[i].Name == rsName {
+			return &meta.Replsets[i], nil
+		}
+	}
+
+	return nil, ErrRSNotFound
 }
 
 // modify applies fn to the restore metadata stored under name and writes the

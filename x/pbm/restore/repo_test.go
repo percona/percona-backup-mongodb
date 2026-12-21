@@ -983,6 +983,417 @@ func TestSetRSDone(t *testing.T) {
 	})
 }
 
+func TestUpdateNodeMeta(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("adds a node that is not there yet", func(t *testing.T) {
+		repo := newTestRepo(t)
+		insertWithRS(t, repo, "rst", "rs0")
+
+		node := &RestoreNode{Name: "rs0-1", Status: StatusInProgress}
+		if err := repo.UpdateNodeMeta(ctx, "rst", "rs0", node); err != nil {
+			t.Fatalf("UpdateNodeMeta: %v", err)
+		}
+
+		got := getNode(t, repo, "rst", "rs0", "rs0-1")
+		if got.Status != StatusInProgress {
+			t.Errorf("Status = %q, want %q", got.Status, StatusInProgress)
+		}
+	})
+
+	t.Run("replaces the node of the same name", func(t *testing.T) {
+		repo := newTestRepo(t)
+		insertWithRS(t, repo, "rst", "rs0")
+
+		if err := repo.UpdateNodeMeta(ctx, "rst", "rs0", &RestoreNode{
+			Name:   "rs0-1",
+			Status: StatusInProgress,
+		}); err != nil {
+			t.Fatalf("first UpdateNodeMeta: %v", err)
+		}
+		if err := repo.UpdateNodeMeta(ctx, "rst", "rs0", &RestoreNode{
+			Name:   "rs0-1",
+			Status: StatusError,
+			Error:  "boom",
+		}); err != nil {
+			t.Fatalf("second UpdateNodeMeta: %v", err)
+		}
+
+		meta, err := repo.Get(ctx, "rst")
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if n := len(meta.Replsets[0].Nodes); n != 1 {
+			t.Fatalf("got %d nodes, want 1", n)
+		}
+		got := meta.Replsets[0].Nodes[0]
+		if got.Status != StatusError || got.Error != "boom" {
+			t.Errorf("node = (%q, %q), want (%q, %q)", got.Status, got.Error, StatusError, "boom")
+		}
+	})
+
+	t.Run("leaves other nodes, sections and top-level fields alone", func(t *testing.T) {
+		repo := newTestRepo(t)
+		insertWithRS(t, repo, "rst", "rs0", "rs1")
+
+		for _, n := range []string{"rs0-1", "rs0-2"} {
+			if err := repo.UpdateNodeMeta(ctx, "rst", "rs0", &RestoreNode{
+				Name:   n,
+				Status: StatusInProgress,
+			}); err != nil {
+				t.Fatalf("UpdateNodeMeta %s: %v", n, err)
+			}
+		}
+
+		if err := repo.UpdateNodeMeta(ctx, "rst", "rs0", &RestoreNode{
+			Name:   "rs0-2",
+			Status: StatusDone,
+		}); err != nil {
+			t.Fatalf("UpdateNodeMeta rs0-2: %v", err)
+		}
+
+		meta, err := repo.Get(ctx, "rst")
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		nodes := meta.Replsets[0].Nodes
+		if len(nodes) != 2 {
+			t.Fatalf("got %d nodes, want 2", len(nodes))
+		}
+		if nodes[0].Name != "rs0-1" || nodes[0].Status != StatusInProgress {
+			t.Errorf("rs0-1 = (%q, %q), want (%q, %q)",
+				nodes[0].Name, nodes[0].Status, "rs0-1", StatusInProgress)
+		}
+		if nodes[1].Name != "rs0-2" || nodes[1].Status != StatusDone {
+			t.Errorf("rs0-2 = (%q, %q), want (%q, %q)",
+				nodes[1].Name, nodes[1].Status, "rs0-2", StatusDone)
+		}
+		if meta.Replsets[0].Status != StatusInProgress {
+			t.Errorf("rs0 Status = %q, want %q", meta.Replsets[0].Status, StatusInProgress)
+		}
+		if len(meta.Replsets[1].Nodes) != 0 {
+			t.Errorf("rs1 got %d nodes, want 0", len(meta.Replsets[1].Nodes))
+		}
+		if meta.Status != StatusInProgress {
+			t.Errorf("top-level Status = %q, want %q", meta.Status, StatusInProgress)
+		}
+	})
+
+	t.Run("survives a concurrent write to another node", func(t *testing.T) {
+		cli := newEtcdClient(t)
+		repo := New(cli)
+		insertWithRS(t, repo, "rst", "rs0")
+
+		// rs0-2 lands while rs0-1 is being written, so rs0-1 retries and
+		// both nodes end up stored.
+		concurrent := false
+		_, err := repo.modify(ctx, "rst", func(m *RestoreMeta) error {
+			if !concurrent {
+				concurrent = true
+				if err := repo.UpdateNodeMeta(ctx, "rst", "rs0", &RestoreNode{Name: "rs0-2"}); err != nil {
+					t.Fatalf("concurrent UpdateNodeMeta: %v", err)
+				}
+			}
+			m.Replsets[0].Nodes = append(m.Replsets[0].Nodes, RestoreNode{Name: "rs0-1"})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("modify: %v", err)
+		}
+
+		meta, err := repo.Get(ctx, "rst")
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if n := len(meta.Replsets[0].Nodes); n != 2 {
+			t.Fatalf("got %d nodes, want 2: a concurrent node was lost", n)
+		}
+	})
+
+	t.Run("reports an unknown replset", func(t *testing.T) {
+		repo := newTestRepo(t)
+		insertWithRS(t, repo, "rst", "rs0")
+
+		err := repo.UpdateNodeMeta(ctx, "rst", "rs9", &RestoreNode{Name: "rs9-1"})
+		if !errors.Is(err, ErrRSNotFound) {
+			t.Errorf("err = %v, want %v", err, ErrRSNotFound)
+		}
+	})
+
+	t.Run("reports an unknown restore", func(t *testing.T) {
+		repo := newTestRepo(t)
+
+		err := repo.UpdateNodeMeta(ctx, "ghost", "rs0", &RestoreNode{Name: "rs0-1"})
+		if !errors.Is(err, ErrNotFound) {
+			t.Errorf("err = %v, want %v", err, ErrNotFound)
+		}
+	})
+
+	t.Run("empty restore name returns ErrNoName", func(t *testing.T) {
+		repo := newTestRepo(t)
+
+		err := repo.UpdateNodeMeta(ctx, "", "rs0", &RestoreNode{Name: "rs0-1"})
+		if !errors.Is(err, ErrNoName) {
+			t.Errorf("err = %v, want %v", err, ErrNoName)
+		}
+	})
+
+	t.Run("empty replset name returns ErrNoRSName", func(t *testing.T) {
+		repo := newTestRepo(t)
+
+		err := repo.UpdateNodeMeta(ctx, "rst", "", &RestoreNode{Name: "rs0-1"})
+		if !errors.Is(err, ErrNoRSName) {
+			t.Errorf("err = %v, want %v", err, ErrNoRSName)
+		}
+	})
+
+	t.Run("nil node returns ErrNoNodeName", func(t *testing.T) {
+		repo := newTestRepo(t)
+
+		err := repo.UpdateNodeMeta(ctx, "rst", "rs0", nil)
+		if !errors.Is(err, ErrNoNodeName) {
+			t.Errorf("err = %v, want %v", err, ErrNoNodeName)
+		}
+	})
+
+	t.Run("empty node name returns ErrNoNodeName", func(t *testing.T) {
+		repo := newTestRepo(t)
+		insertWithRS(t, repo, "rst", "rs0")
+
+		err := repo.UpdateNodeMeta(ctx, "rst", "rs0", &RestoreNode{})
+		if !errors.Is(err, ErrNoNodeName) {
+			t.Errorf("err = %v, want %v", err, ErrNoNodeName)
+		}
+
+		meta, err := repo.Get(ctx, "rst")
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if n := len(meta.Replsets[0].Nodes); n != 0 {
+			t.Errorf("got %d nodes, want 0", n)
+		}
+	})
+}
+
+func TestSetNodeError(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("records the error and the status on the node", func(t *testing.T) {
+		repo := newTestRepo(t)
+		insertWithNodes(t, repo, "rst", "rs0", "rs0-1")
+
+		if err := repo.SetNodeError(ctx, "rst", "rs0", "rs0-1", errors.New("boom")); err != nil {
+			t.Fatalf("SetNodeError: %v", err)
+		}
+
+		got := getNode(t, repo, "rst", "rs0", "rs0-1")
+		if got.Error != "boom" {
+			t.Errorf("Error = %q, want %q", got.Error, "boom")
+		}
+		if got.Status != StatusError {
+			t.Errorf("Status = %q, want %q", got.Status, StatusError)
+		}
+	})
+
+	t.Run("tolerates a nil cause", func(t *testing.T) {
+		repo := newTestRepo(t)
+		insertWithNodes(t, repo, "rst", "rs0", "rs0-1")
+
+		if err := repo.SetNodeError(ctx, "rst", "rs0", "rs0-1", nil); err != nil {
+			t.Fatalf("SetNodeError: %v", err)
+		}
+
+		got := getNode(t, repo, "rst", "rs0", "rs0-1")
+		if got.Error != "" {
+			t.Errorf("Error = %q, want empty", got.Error)
+		}
+		if got.Status != StatusError {
+			t.Errorf("Status = %q, want %q", got.Status, StatusError)
+		}
+	})
+
+	t.Run("leaves the other nodes, the section and the top level alone", func(t *testing.T) {
+		repo := newTestRepo(t)
+		insertWithNodes(t, repo, "rst", "rs0", "rs0-1", "rs0-2")
+
+		if err := repo.SetNodeError(ctx, "rst", "rs0", "rs0-2", errors.New("boom")); err != nil {
+			t.Fatalf("SetNodeError: %v", err)
+		}
+
+		meta, err := repo.Get(ctx, "rst")
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		other := meta.Replsets[0].Nodes[0]
+		if other.Status != StatusInProgress || other.Error != "" {
+			t.Errorf("rs0-1 = (%q, %q), want (%q, empty)", other.Status, other.Error, StatusInProgress)
+		}
+		if meta.Replsets[0].Status != StatusInProgress || meta.Replsets[0].Error != "" {
+			t.Errorf("rs0 = (%q, %q), want (%q, empty)",
+				meta.Replsets[0].Status, meta.Replsets[0].Error, StatusInProgress)
+		}
+		if meta.Status != StatusInProgress || meta.Error != "" {
+			t.Errorf("top level = (%q, %q), want (%q, empty)", meta.Status, meta.Error, StatusInProgress)
+		}
+	})
+
+	t.Run("reports an unknown node", func(t *testing.T) {
+		repo := newTestRepo(t)
+		insertWithNodes(t, repo, "rst", "rs0", "rs0-1")
+
+		err := repo.SetNodeError(ctx, "rst", "rs0", "rs0-9", errors.New("boom"))
+		if !errors.Is(err, ErrNodeNotFound) {
+			t.Errorf("err = %v, want %v", err, ErrNodeNotFound)
+		}
+	})
+
+	t.Run("reports an unknown replset", func(t *testing.T) {
+		repo := newTestRepo(t)
+		insertWithNodes(t, repo, "rst", "rs0", "rs0-1")
+
+		err := repo.SetNodeError(ctx, "rst", "rs9", "rs0-1", errors.New("boom"))
+		if !errors.Is(err, ErrRSNotFound) {
+			t.Errorf("err = %v, want %v", err, ErrRSNotFound)
+		}
+	})
+
+	t.Run("reports an unknown restore", func(t *testing.T) {
+		repo := newTestRepo(t)
+
+		err := repo.SetNodeError(ctx, "ghost", "rs0", "rs0-1", errors.New("boom"))
+		if !errors.Is(err, ErrNotFound) {
+			t.Errorf("err = %v, want %v", err, ErrNotFound)
+		}
+	})
+
+	t.Run("empty restore name returns ErrNoName", func(t *testing.T) {
+		repo := newTestRepo(t)
+
+		err := repo.SetNodeError(ctx, "", "rs0", "rs0-1", errors.New("boom"))
+		if !errors.Is(err, ErrNoName) {
+			t.Errorf("err = %v, want %v", err, ErrNoName)
+		}
+	})
+
+	t.Run("empty replset name returns ErrNoRSName", func(t *testing.T) {
+		repo := newTestRepo(t)
+
+		err := repo.SetNodeError(ctx, "rst", "", "rs0-1", errors.New("boom"))
+		if !errors.Is(err, ErrNoRSName) {
+			t.Errorf("err = %v, want %v", err, ErrNoRSName)
+		}
+	})
+
+	t.Run("empty node name returns ErrNoNodeName", func(t *testing.T) {
+		repo := newTestRepo(t)
+
+		err := repo.SetNodeError(ctx, "rst", "rs0", "", errors.New("boom"))
+		if !errors.Is(err, ErrNoNodeName) {
+			t.Errorf("err = %v, want %v", err, ErrNoNodeName)
+		}
+	})
+}
+
+func TestSetNodeDone(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("moves the node to done", func(t *testing.T) {
+		repo := newTestRepo(t)
+		insertWithNodes(t, repo, "rst", "rs0", "rs0-1")
+
+		if err := repo.SetNodeDone(ctx, "rst", "rs0", "rs0-1"); err != nil {
+			t.Fatalf("SetNodeDone: %v", err)
+		}
+
+		got := getNode(t, repo, "rst", "rs0", "rs0-1")
+		if got.Status != StatusDone {
+			t.Errorf("Status = %q, want %q", got.Status, StatusDone)
+		}
+	})
+
+	t.Run("leaves the other nodes, the section and the top level alone", func(t *testing.T) {
+		repo := newTestRepo(t)
+		insertWithNodes(t, repo, "rst", "rs0", "rs0-1", "rs0-2")
+
+		if err := repo.SetNodeDone(ctx, "rst", "rs0", "rs0-2"); err != nil {
+			t.Fatalf("SetNodeDone: %v", err)
+		}
+
+		meta, err := repo.Get(ctx, "rst")
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if s := meta.Replsets[0].Nodes[0].Status; s != StatusInProgress {
+			t.Errorf("rs0-1 Status = %q, want %q", s, StatusInProgress)
+		}
+		if s := meta.Replsets[0].Nodes[1].Status; s != StatusDone {
+			t.Errorf("rs0-2 Status = %q, want %q", s, StatusDone)
+		}
+		if meta.Replsets[0].Status != StatusInProgress {
+			t.Errorf("rs0 Status = %q, want %q", meta.Replsets[0].Status, StatusInProgress)
+		}
+		if meta.Status != StatusInProgress {
+			t.Errorf("top-level Status = %q, want %q", meta.Status, StatusInProgress)
+		}
+	})
+
+	t.Run("reports an unknown node", func(t *testing.T) {
+		repo := newTestRepo(t)
+		insertWithNodes(t, repo, "rst", "rs0", "rs0-1")
+
+		err := repo.SetNodeDone(ctx, "rst", "rs0", "rs0-9")
+		if !errors.Is(err, ErrNodeNotFound) {
+			t.Errorf("err = %v, want %v", err, ErrNodeNotFound)
+		}
+	})
+
+	t.Run("reports an unknown replset", func(t *testing.T) {
+		repo := newTestRepo(t)
+		insertWithNodes(t, repo, "rst", "rs0", "rs0-1")
+
+		err := repo.SetNodeDone(ctx, "rst", "rs9", "rs0-1")
+		if !errors.Is(err, ErrRSNotFound) {
+			t.Errorf("err = %v, want %v", err, ErrRSNotFound)
+		}
+	})
+
+	t.Run("reports an unknown restore", func(t *testing.T) {
+		repo := newTestRepo(t)
+
+		err := repo.SetNodeDone(ctx, "ghost", "rs0", "rs0-1")
+		if !errors.Is(err, ErrNotFound) {
+			t.Errorf("err = %v, want %v", err, ErrNotFound)
+		}
+	})
+
+	t.Run("empty restore name returns ErrNoName", func(t *testing.T) {
+		repo := newTestRepo(t)
+
+		err := repo.SetNodeDone(ctx, "", "rs0", "rs0-1")
+		if !errors.Is(err, ErrNoName) {
+			t.Errorf("err = %v, want %v", err, ErrNoName)
+		}
+	})
+
+	t.Run("empty replset name returns ErrNoRSName", func(t *testing.T) {
+		repo := newTestRepo(t)
+
+		err := repo.SetNodeDone(ctx, "rst", "", "rs0-1")
+		if !errors.Is(err, ErrNoRSName) {
+			t.Errorf("err = %v, want %v", err, ErrNoRSName)
+		}
+	})
+
+	t.Run("empty node name returns ErrNoNodeName", func(t *testing.T) {
+		repo := newTestRepo(t)
+
+		err := repo.SetNodeDone(ctx, "rst", "rs0", "")
+		if !errors.Is(err, ErrNoNodeName) {
+			t.Errorf("err = %v, want %v", err, ErrNoNodeName)
+		}
+	})
+}
+
 // newEtcdClient dials the test etcd and resets the restore keyspace, so each
 // test starts from an empty store.
 func newEtcdClient(t *testing.T) *clientv3.Client {
@@ -1032,4 +1443,61 @@ func concurrentWrite(t *testing.T, cli *clientv3.Client, name string, fn func(*R
 	if err != nil {
 		t.Fatalf("concurrent modify: %v", err)
 	}
+}
+
+// insertWithRS stores a new in-progress restore carrying an empty section for
+// each of rsNames.
+func insertWithRS(t *testing.T, repo *Repo, name string, rsNames ...string) {
+	t.Helper()
+
+	if err := repo.Insert(t.Context(), testMeta(name)); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	for _, rs := range rsNames {
+		if err := repo.UpdateRSMeta(t.Context(), name, &RestoreReplset{
+			Name:   rs,
+			Status: StatusInProgress,
+		}); err != nil {
+			t.Fatalf("UpdateRSMeta %s: %v", rs, err)
+		}
+	}
+}
+
+// insertWithNodes stores a new in-progress restore with the rsName section
+// holding an in-progress entry for each of nodeNames.
+func insertWithNodes(t *testing.T, repo *Repo, name, rsName string, nodeNames ...string) {
+	t.Helper()
+
+	insertWithRS(t, repo, name, rsName)
+	for _, n := range nodeNames {
+		if err := repo.UpdateNodeMeta(t.Context(), name, rsName, &RestoreNode{
+			Name:   n,
+			Status: StatusInProgress,
+		}); err != nil {
+			t.Fatalf("UpdateNodeMeta %s: %v", n, err)
+		}
+	}
+}
+
+// getNode reads back the nodeName entry of the rsName section.
+func getNode(t *testing.T, repo *Repo, name, rsName, nodeName string) RestoreNode {
+	t.Helper()
+
+	meta, err := repo.Get(t.Context(), name)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	for _, rs := range meta.Replsets {
+		if rs.Name != rsName {
+			continue
+		}
+		for _, n := range rs.Nodes {
+			if n.Name == nodeName {
+				return n
+			}
+		}
+	}
+	t.Fatalf("node %s/%s not found", rsName, nodeName)
+
+	return RestoreNode{}
 }

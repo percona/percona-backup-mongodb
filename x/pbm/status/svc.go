@@ -68,16 +68,18 @@ type AgentInfo struct {
 }
 
 type MongoInfo struct {
-	SetName     string
-	Me          string
-	Sharded     bool
-	ConfigSvr   bool
-	IsPrimary   bool
-	Secondary   bool
-	Hidden      bool
-	Passive     bool
-	ArbiterOnly bool
-	Status      string
+	SetName      string
+	Me           string
+	Sharded      bool
+	ConfigSvr    bool
+	IsPrimary    bool
+	Secondary    bool
+	Hidden       bool
+	Passive      bool
+	ArbiterOnly  bool
+	MongoVersion string // todo: implement this
+	FCV          string // todo: implement this
+	Status       string
 }
 
 type SubsysStatus struct {

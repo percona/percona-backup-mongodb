@@ -68,6 +68,8 @@ const (
 	defaultCSRSdbpath = "/data/configdb"
 	bcpDir            = "__dir__"
 
+	physRestoresDir = ".pbm.restore"
+
 	mongofslock = "mongod.lock"
 
 	defaultPort = 27017
@@ -80,13 +82,17 @@ const (
 )
 
 const (
-	PhaseStarting phasesync.Phase = "starting"
-	PhaseRunning  phasesync.Phase = "running"
-	PhaseDone     phasesync.Phase = "done"
+	PhaseStarting      phasesync.Phase = "starting"
+	PhaseMetaCreated   phasesync.Phase = "metaCreated"
+	PhaseMetaRSCreated phasesync.Phase = "metaCreatedRS"
+	PhaseRunning       phasesync.Phase = "running"
+	PhaseDone          phasesync.Phase = "done"
 )
 
 var phases = []phasesync.Phase{
 	PhaseStarting,
+	PhaseMetaCreated,
+	PhaseMetaRSCreated,
 	PhaseRunning,
 	PhaseDone,
 }
@@ -244,6 +250,11 @@ func (r *PhysRestore) Run(
 	if err != nil {
 		return errors.Wrap(err, "get storage")
 	}
+	lg.Info(
+		"backup storage created",
+		zap.String("type", cfg.Storage.Typ()),
+		zap.String("path", cfg.Storage.Path()),
+	)
 
 	opts := Options{}
 	if err := json.Unmarshal(rawOpts, &opts); err != nil {
@@ -277,36 +288,88 @@ func (r *PhysRestore) Run(
 		return err
 	}
 
-	meta := &RestoreMeta{
-		Type:      defs.PhysicalBackup,
-		Name:      r.name,
-		Backup:    opts.BackupName,
-		StartTime: time.Now().Unix(),
-		Status:    StatusInProgress,
-		Replsets:  []RestoreReplset{{Name: r.nodeInfo.Me}},
+	if isLeader {
+		err = r.initMeta(
+			ctx,
+			name,
+			opts.BackupName,
+			startTime.Unix(),
+			agent.MongoInfo.MongoVersion,
+			agent.MongoInfo.FCV,
+		)
+		if err != nil {
+			return errors.Wrap(err, "init meta")
+		}
+		lg.Info("init restore meta")
 	}
-	_ = meta
 
-	// todo: cleandup, status handling, and closing logic
-	// var progress nodeStatus
-	// defer func() {
-	// 	if cmd.Exit && err == nil {
-	// 		// nothing to cleanup in case of successful ext restore with exit
-	// 		r.closeStorages()
-	// 		return
-	// 	}
-	// 	if err != nil && !errors.Is(err, ErrNoDataForShard) {
-	// 		r.MarkFailed(err)
-	// 	}
-	//
-	// 	noerr := err == nil
-	// 	err = r.close(noerr, progress)
-	// 	if err != nil {
-	// 		err = errors.Wrap(err, "snapshot close")
-	// 	}
-	// }()
+	defer func() {
+		if err != nil && isLeader {
+			derr := r.repo.SetError(context.Background(), name, err)
+			if derr != nil {
+				lg.Error("set cluster error status", zap.Error(derr))
+			}
+		}
+	}()
 
-	lg.Debug("start snapshot", zap.Int("tmp-port", r.tmpPort))
+	pTS, err = b.AdvanceWithLog(ctx, lg, PhaseMetaCreated, isSharded, pTS)
+	if err != nil {
+		return err
+	}
+
+	if agent.MongoInfo.IsPrimary {
+		rsMeta := &RestoreReplset{
+			Name:         agent.MongoInfo.SetName,
+			PBMVersion:   agent.Version,
+			MongoVersion: agent.MongoInfo.MongoVersion,
+			FCV:          agent.MongoInfo.FCV,
+			Status:       StatusInProgress,
+			Nodes:        []RestoreNode{},
+		}
+		err = r.repo.UpdateRSMeta(ctx, name, rsMeta)
+		if err != nil {
+			return errors.Wrap(err, "add rs meta")
+		}
+	}
+	defer func() {
+		if err != nil {
+			derr := r.repo.SetRSError(context.Background(), name, agent.MongoInfo.SetName, err)
+			if derr != nil {
+				lg.Error("set RS error status", zap.Error(derr))
+			}
+		}
+	}()
+
+	pTS, err = b.AdvanceWithLog(ctx, lg, PhaseMetaRSCreated, isSharded, pTS)
+	if err != nil {
+		return err
+	}
+
+	nodeMeta := &RestoreNode{
+		Name:         agent.MongoInfo.Me,
+		Status:       StatusInProgress,
+		PBMVersion:   agent.Version,
+		MongoVersion: agent.MongoInfo.MongoVersion,
+		FCV:          agent.MongoInfo.FCV,
+	}
+	err = r.repo.UpdateNodeMeta(ctx, name, agent.MongoInfo.SetName, nodeMeta)
+	if err != nil {
+		return errors.Wrap(err, "add node meta")
+	}
+	defer func() {
+		if err != nil {
+			derr := r.repo.SetNodeError(
+				context.Background(),
+				name,
+				agent.MongoInfo.SetName,
+				agent.MongoInfo.Me,
+				err,
+			)
+			if derr != nil {
+				lg.Error("set RS error status", zap.Error(derr))
+			}
+		}
+	}()
 
 	err = r.prepareBackup(ctx, name)
 	if err != nil {
@@ -314,9 +377,7 @@ func (r *PhysRestore) Run(
 	}
 	r.restoreTS = r.bcp.LastWriteTS
 
-	// turn off pitr, slicer shold be stop during restore
-
-	// check do we want to stop balancer
+	// todo: turn off pitr, slicer shold be stop during restore
 
 	// Detect configurations where mongod shutdown is impossible.
 	if err = r.checkShutdownFails(ctx); err != nil {
@@ -328,6 +389,11 @@ func (r *PhysRestore) Run(
 		return err
 	}
 
+	lg.Debug("running physical restore", zap.Int("tmp-port", r.tmpPort))
+
+	// todo: turn off status svc
+
+	// todo: implement simpler shutdown using --force flag
 	// On this stage, mongod is gonna be turned off.
 	lg.Info("stopping mongod and flushing old data")
 	err = r.flush(ctx)
@@ -360,27 +426,81 @@ func (r *PhysRestore) Run(
 	// clean up dbPath nor write error status for the node whatever happens
 	// next.
 
-	pTS, err = b.AdvanceWithLog(ctx, lg, PhaseDone, isSharded, pTS)
+	_, err = b.AdvanceWithLog(ctx, lg, PhaseDone, isSharded, pTS)
 	if err != nil {
 		return err
 	}
 
-	// if err != nil {
-	// 	if r.nodeInfo.IsLeader() {
-	// 		// before returning try to create meta
-	// 		merr := r.dumpMeta(meta, stat, "")
-	// 		if merr != nil {
-	// 			r.log.Warning("writing restore meta to storage: %v", merr)
-	// 		}
-	// 	}
-	// 	return errors.Wrapf(err, "moving to state %s", defs.StatusDone)
-	// }
+	finishTime := time.Now().UTC()
+	if isLeader {
+		if err = r.repo.SetFinishTime(ctx, name, finishTime.Unix()); err != nil {
+			return errors.Wrap(err, "set restore finish time")
+		}
+		if err = r.writeMeta(ctx, lg, name, r.stg); err != nil {
+			return errors.Wrap(err, "write restore meta")
+		}
+	}
 
-	// todo: add for PoC
-	// err = r.dumpMeta(meta, stat, "")
-	// if err != nil {
-	// 	return errors.Wrap(err, "writing restore meta to storage")
-	// }
+	lg.Info("restore finished",
+		zap.Time("start", startTime),
+		zap.Time("finish", finishTime),
+		zap.Duration("duration", finishTime.Sub(startTime)))
+
+	return nil
+}
+
+func (s *PhysRestore) initMeta(
+	ctx context.Context,
+	name, backupName string,
+	startTime int64,
+	mongoVer string,
+	fcv string,
+) error {
+	meta := &RestoreMeta{
+		Type:         defs.PhysicalBackup,
+		Name:         name,
+		Backup:       backupName,
+		Status:       StatusInProgress,
+		Replsets:     []RestoreReplset{},
+		PBMVersion:   version.Current().Version,
+		MongoVersion: mongoVer,
+		FCV:          fcv,
+		StartTime:    startTime,
+	}
+
+	// todo: injet version
+	fcv, err := version.GetFCV(ctx, s.nodeConn)
+	if err != nil {
+		return errors.Wrap(err, "get featureCompatibilityVersion")
+	}
+	meta.FCV = fcv
+
+	return s.repo.Insert(ctx, meta)
+}
+
+// writeMeta dumps the restore metadata on the storage.
+func (r *PhysRestore) writeMeta(
+	ctx context.Context,
+	lg *zap.Logger,
+	name string,
+	stg storage.Storage,
+) error {
+	meta, err := r.repo.Get(ctx, name)
+	if err != nil {
+		return errors.Wrap(err, "get restore meta")
+	}
+
+	data, err := json.MarshalIndent(meta, "", "\t")
+	if err != nil {
+		return errors.Wrap(err, "marshal meta")
+	}
+
+	fname := fmt.Sprintf("%s/%s.json", physRestoresDir, meta.Name)
+	err = stg.Save(fname, bytes.NewReader(data), storage.Size(int64(len(data))))
+	if err != nil {
+		return errors.Wrapf(err, "save %q", fname)
+	}
+	lg.Info("metadata for the restore operation is written to storage", zap.String("file", fname))
 
 	return nil
 }
@@ -529,7 +649,7 @@ func (r *PhysRestore) flush(ctx context.Context) error {
 
 	if r.nodeInfo.IsConfigSrv() {
 		// todo: add status wait
-		// r.lg.Debug("waiting for shards to shutdown")
+		r.lg.Debug("waiting for shards to shutdown")
 		// _, err := r.waitFiles(defs.StatusDown, r.syncPathDataShards, false)
 		// if err != nil {
 		// 	return errors.Wrap(err, "wait for datashards to shutdown")
@@ -877,56 +997,6 @@ func (r *PhysRestore) cleanupDatadir(bcpFiles []backup.File) error {
 		}
 		return nil
 	})
-}
-
-// todo: should be called writeMeta, see backup
-func (r *PhysRestore) dumpMeta(meta *RestoreMeta, s defs.Status, msg string) error {
-	r.lg.Info("writing restore meta")
-
-	// todo: get meta from etcd, write it on the storage
-
-	// name := fmt.Sprintf("%s/%s.json", defs.PhysRestoresDir, meta.Name)
-	// _, err := r.stg.FileStat(name)
-	// if err == nil {
-	// 	r.lg.Warning("meta `%s` already exists, trying write %s status with '%s'", name, s, msg)
-	// 	return nil
-	// }
-	// if !errors.Is(err, storage.ErrNotExist) {
-	// 	return errors.Wrapf(err, "check restore meta `%s`", name)
-	// }
-
-	// We'll try to build as accurate meta as possible but it won't
-	// be 100% accurate as not all agents have reported its final state yet
-	// The meta generated here is more for debugging porpuses (just in case).
-	// `pbm status` and `resync` will always rebuild it from agents' reports
-	// not relying solely on this file.
-	// condsm, err := GetPhysRestoreMeta(meta.Name, r.stg, r.lg)
-	// if err == nil {
-	// 	meta.Replsets = condsm.Replsets
-	// 	meta.Status = condsm.Status
-	// 	meta.LastTransitionTS = condsm.LastTransitionTS
-	// 	meta.Error = condsm.Error
-	// 	meta.Hb = condsm.Hb
-	// 	meta.Conditions = condsm.Conditions
-	// }
-	// if err != nil || s == defs.StatusError {
-	// 	ts := time.Now().Unix()
-	// 	meta.Status = s
-	// 	meta.Conditions = append(meta.Conditions, &Condition{Timestamp: ts, Status: s})
-	// 	meta.LastTransitionTS = ts
-	// 	meta.Error = fmt.Sprintf("%s/%s: %s", r.nodeInfo.SetName, r.nodeInfo.Me, msg)
-	// }
-	//
-	// buf, err := json.MarshalIndent(meta, "", "\t")
-	// if err != nil {
-	// 	return errors.Wrap(err, "encode restore meta")
-	// }
-	// err = storage.RetryableWrite(r.stg, name, buf)
-	// if err != nil {
-	// 	return errors.Wrap(err, "write restore meta")
-	// }
-	//
-	return nil
 }
 
 // copyFileJob is all copy operations targeting one destination file, in the
@@ -1753,31 +1823,10 @@ func getRS(bcp *backup.BackupMeta, rs string) *backup.BackupReplset {
 func (r *PhysRestore) prepareBackup(ctx context.Context, backupName string) error {
 	var err error
 	r.bcp, err = r.bcpRepo.Get(ctx, backupName)
-	// todo: we don't need this handling, backup should be in db
-	// if errors.Is(err, errors.ErrNotFound) {
-	// 	r.bcp, err = GetMetaFromStore(r.stg, backupName)
-	// }
 	if err != nil {
 		return errors.Wrap(err, "get backup metadata")
 	}
-	// todo: cannot happened remove it
-	if r.bcp == nil {
-		return errors.New("snapshot name doesn't set")
-	}
-	// r.bcpStg, err = util.StorageWithDownloaderFromConfig(
-	// 	&r.bcp.Store.StorageConf, r.confOpts, r.nodeInfo.Me, log.LogEventFromContext(ctx))
-	// if err != nil {
-	// 	return errors.Wrap(err, "get backup storage")
-	// }
-	//
 
-	// todo:
-	// err = r.repo.SetBackup(r.name, r.bcp.Name)
-	// if err != nil {
-	// 	return errors.Wrap(err, "set backup name")
-	// }
-
-	// todo: move validation befoer
 	if r.bcp.Status != backup.StatusDone {
 		return errors.Errorf("backup wasn't successful: status: %s, error: %s", r.bcp.Status, r.bcp.Error)
 	}
