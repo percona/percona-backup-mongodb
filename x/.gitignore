@@ -1,3 +1,6 @@
 /cmd/pbmx/pbmx
 tmp/
 /docker
+/playground/docker
+/playground/docker-rs
+

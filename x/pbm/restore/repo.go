@@ -1,10 +1,35 @@
 package restore
 
 import (
+	"context"
+	"encoding/json"
+	"math/rand/v2"
+	"time"
+
 	clientv3 "go.etcd.io/etcd/client/v3"
+
+	"github.com/percona/percona-backup-mongodb/x/pbm/errors"
 )
 
 const keyPrefix = "/pbm/restores/"
+
+var (
+	ErrNotFound      = errors.New("restore not found")
+	ErrAlreadyExists = errors.New("restore already exists")
+	ErrNoName        = errors.New("restore name is empty")
+	ErrConflict      = errors.New("restore meta conflict")
+	ErrNoRSName      = errors.New("replset name is empty")
+	ErrRSNotFound    = errors.New("replset not found in restore")
+)
+
+const (
+	// maxModifyAttempts bounds the read-modify-write loop
+	maxModifyAttempts = 10
+	// modifyBackoff is the delay before the first retry of a lost race
+	modifyBackoff = 5 * time.Millisecond
+	// modifyMaxBackoff caps the delay between attempts
+	modifyMaxBackoff = 200 * time.Millisecond
+)
 
 // Repo is the restores repository.
 // It manages restore metadata documents persisted in etcd as part
@@ -14,260 +39,250 @@ type Repo struct {
 	ccDB *clientv3.Client
 }
 
-// New creates a backup repository. ccDB persists the metadata.
+// New creates a restore repository which persists metadata to etcd.
 func New(ccDB *clientv3.Client) *Repo {
 	return &Repo{
 		ccDB: ccDB,
 	}
 }
 
-func (r *Repo) SetBackup(name, backupName string) error {
-	// func setRestoreBackup(ctx context.Context, m connect.Client, name, backupName string, nss []string) error {
-	// d := bson.M{"backup": backupName}
-	// if nss != nil {
-	// 	d["nss"] = nss
-	// }
-	//
-	// _, err := m.RestoresCollection().UpdateOne(
-	// 	ctx,
-	// 	bson.D{{"name", name}},
-	// 	bson.D{{"$set", d}},
-	// )
-	//
+// Get returns the restore metadata under the given name.
+func (r *Repo) Get(ctx context.Context, name string) (*RestoreMeta, error) {
+	if name == "" {
+		return nil, ErrNoName
+	}
+
+	resp, err := r.ccDB.Get(ctx, key(name))
+	if err != nil {
+		return nil, errors.Wrap(err, "get restore meta")
+	}
+	if len(resp.Kvs) == 0 {
+		return nil, ErrNotFound
+	}
+
+	meta := &RestoreMeta{}
+	if err := json.Unmarshal(resp.Kvs[0].Value, meta); err != nil {
+		return nil, errors.Wrap(err, "unmarshal restore meta")
+	}
+
+	return meta, nil
+}
+
+// GetAll returns every stored restore metadata, ordered by name ascending.
+// As restore names are timestamps, this yields chronological order.
+// It returns an empty slice when no restores exist.
+func (r *Repo) GetAll(ctx context.Context) ([]*RestoreMeta, error) {
+	resp, err := r.ccDB.Get(ctx, keyPrefix, clientv3.WithPrefix())
+	if err != nil {
+		return nil, errors.Wrap(err, "get restores")
+	}
+
+	out := make([]*RestoreMeta, 0, len(resp.Kvs))
+	for _, kv := range resp.Kvs {
+		meta := &RestoreMeta{}
+		if err := json.Unmarshal(kv.Value, meta); err != nil {
+			return nil, errors.Wrapf(err, "unmarshal restore meta %s", string(kv.Key))
+		}
+		out = append(out, meta)
+	}
+
+	return out, nil
+}
+
+// Insert stores a new restore metadata document.
+// It returns ErrAlreadyExists if a restore with that name is already present.
+func (r *Repo) Insert(ctx context.Context, meta *RestoreMeta) error {
+	if meta.Name == "" {
+		return ErrNoName
+	}
+
+	data, err := json.Marshal(meta)
+	if err != nil {
+		return errors.Wrap(err, "marshal restore")
+	}
+
+	k := key(meta.Name)
+	resp, err := r.ccDB.Txn(ctx).
+		If(clientv3.Compare(clientv3.Version(k), "=", 0)).
+		Then(clientv3.OpPut(k, string(data))).
+		Commit()
+	if err != nil {
+		return errors.Wrap(err, "insert restore meta")
+	}
+	if !resp.Succeeded {
+		return ErrAlreadyExists
+	}
+
 	return nil
 }
 
-// todo: port some of below logic
-/*
-func GetRestoreMetaByOPID(ctx context.Context, m connect.Client, opid string) (*RestoreMeta, error) {
-	return getRestoreMeta(ctx, m, bson.D{{"opid", opid}})
-}
+// UpdateRSMeta adds or replaces the section of rs.Name in the restore metadata.
+// It returns ErrNoRSName when rs is nil or carries no name, as such a section
+// could never be addressed again.
+func (r *Repo) UpdateRSMeta(ctx context.Context, name string, rs *RestoreReplset) error {
+	if rs == nil || rs.Name == "" {
+		return ErrNoRSName
+	}
 
-func GetRestoreMeta(ctx context.Context, m connect.Client, name string) (*RestoreMeta, error) {
-	return getRestoreMeta(ctx, m, bson.D{{"name", name}})
-}
-
-func getRestoreMeta(ctx context.Context, m connect.Client, clause bson.D) (*RestoreMeta, error) {
-	res := m.RestoresCollection().FindOne(ctx, clause)
-	if err := res.Err(); err != nil {
-		if errors.Is(err, mongo.ErrNoDocuments) {
-			return nil, errors.ErrNotFound
+	_, err := r.modify(ctx, name, func(meta *RestoreMeta) error {
+		for i := range meta.Replsets {
+			if meta.Replsets[i].Name == rs.Name {
+				meta.Replsets[i] = *rs
+				return nil
+			}
 		}
-		return nil, errors.Wrap(err, "get")
+		meta.Replsets = append(meta.Replsets, *rs)
+
+		return nil
+	})
+
+	return err
+}
+
+// SetFinishTime records when the restore ended and set done status.
+// It returns ErrNotFound if no such restore exists.
+func (r *Repo) SetFinishTime(ctx context.Context, name string, ts int64) error {
+	_, err := r.modify(ctx, name, func(meta *RestoreMeta) error {
+		meta.FinishTime = ts
+		meta.Status = StatusDone
+		return nil
+	})
+
+	return err
+}
+
+// SetError records the error the restore failed with error status.
+// It returns ErrNotFound if no such restore exists.
+func (r *Repo) SetError(ctx context.Context, name string, cause error) error {
+	msg := ""
+	if cause != nil {
+		msg = cause.Error()
 	}
-	r := &RestoreMeta{}
-	err := res.Decode(r)
-	return r, errors.Wrap(err, "decode")
-}
 
-func ChangeRestoreStateOPID(ctx context.Context, m connect.Client, opid string, s defs.Status, msg string) error {
-	return changeRestoreState(ctx, m, bson.D{{"name", opid}}, s, msg)
-}
-
-func ChangeRestoreState(ctx context.Context, m connect.Client, name string, s defs.Status, msg string) error {
-	return changeRestoreState(ctx, m, bson.D{{"name", name}}, s, msg)
-}
-
-func changeRestoreState(ctx context.Context, m connect.Client, clause bson.D, s defs.Status, msg string) error {
-	ts := time.Now().UTC().Unix()
-	_, err := m.RestoresCollection().UpdateOne(
-		ctx,
-		clause,
-		bson.D{
-			{"$set", bson.M{"status": s}},
-			{"$set", bson.M{"last_transition_ts": ts}},
-			{"$set", bson.M{"error": msg}},
-			{"$push", bson.M{"conditions": Condition{Timestamp: ts, Status: s, Error: msg}}},
-		},
-	)
-
-	return err
-}
-
-func ChangeRestoreRSState(
-	ctx context.Context,
-	m connect.Client,
-	name,
-	rsName string,
-	s defs.Status,
-	msg string,
-) error {
-	ts := time.Now().UTC().Unix()
-	_, err := m.RestoresCollection().UpdateOne(
-		ctx,
-		bson.D{{"name", name}, {"replsets.name", rsName}},
-		bson.D{
-			{"$set", bson.M{"replsets.$.status": s}},
-			{"$set", bson.M{"replsets.$.last_transition_ts": ts}},
-			{"$set", bson.M{"replsets.$.error": msg}},
-			{"$push", bson.M{"replsets.$.conditions": Condition{Timestamp: ts, Status: s, Error: msg}}},
-		},
-	)
-
-	return err
-}
-
-func RestoreSetRSTxn(
-	ctx context.Context,
-	m connect.Client,
-	name, rsName string,
-	txn []phys.RestoreTxn,
-) error {
-	_, err := m.RestoresCollection().UpdateOne(
-		ctx,
-		bson.D{{"name", name}, {"replsets.name", rsName}},
-		bson.D{{"$set", bson.M{"replsets.$.committed_txn": txn, "replsets.$.txn_set": true}}},
-	)
-
-	return err
-}
-
-func RestoreSetRSStat(
-	ctx context.Context,
-	m connect.Client,
-	name, rsName string,
-	stat phys.RestoreShardStat,
-) error {
-	_, err := m.RestoresCollection().UpdateOne(
-		ctx,
-		bson.D{{"name", name}, {"replsets.name", rsName}},
-		bson.D{{"$set", bson.M{"replsets.$.stat": stat}}},
-	)
-
-	return err
-}
-
-func RestoreSetStat(ctx context.Context, m connect.Client, name string, stat phys.RestoreStat) error {
-	_, err := m.RestoresCollection().UpdateOne(
-		ctx,
-		bson.D{{"name", name}},
-		bson.D{{"$set", bson.M{"stat": stat}}},
-	)
-
-	return err
-}
-
-func RestoreSetRSPartTxn(ctx context.Context, m connect.Client, name, rsName string, txn []db.Oplog) error {
-	_, err := m.RestoresCollection().UpdateOne(
-		ctx,
-		bson.D{{"name", name}, {"replsets.name", rsName}},
-		bson.D{{"$set", bson.M{"replsets.$.partial_txn": txn}}},
-	)
-
-	return err
-}
-
-func SetCurrentOp(ctx context.Context, m connect.Client, name, rsName string, ts bson.Timestamp) error {
-	_, err := m.RestoresCollection().UpdateOne(
-		ctx,
-		bson.D{{"name", name}, {"replsets.name", rsName}},
-		bson.D{{"$set", bson.M{"replsets.$.op": ts}}},
-	)
-
-	return err
-}
-
-func SetRestoreMeta(ctx context.Context, m connect.Client, meta *RestoreMeta) error {
-	meta.LastTransitionTS = meta.StartTS
-	meta.Conditions = append(meta.Conditions, &Condition{
-		Timestamp: meta.StartTS,
-		Status:    meta.Status,
+	_, err := r.modify(ctx, name, func(meta *RestoreMeta) error {
+		meta.Error = msg
+		meta.FinishTime = time.Now().UTC().Unix()
+		meta.Status = StatusError
+		return nil
 	})
 
-	_, err := m.RestoresCollection().InsertOne(ctx, meta)
-
 	return err
 }
 
-func SetRestoreMetaIfNotExists(ctx context.Context, m connect.Client, meta *RestoreMeta) error {
-	meta.LastTransitionTS = meta.StartTS
-	meta.Conditions = append(meta.Conditions, &Condition{
-		Timestamp: meta.StartTS,
-		Status:    meta.Status,
-	})
+// SetRSError sets on the rsName section the error that replset failed with,
+// and the error status.
+// It returns ErrNotFound if no such restore exists and ErrRSNotFound if RS doesn't exist.
+func (r *Repo) SetRSError(ctx context.Context, name, rsName string, cause error) error {
+	if rsName == "" {
+		return ErrNoRSName
+	}
 
-	_, err := m.RestoresCollection().UpdateOne(ctx,
-		bson.D{{"name", meta.Name}},
-		bson.D{{"$set", meta}},
-		options.UpdateOne().SetUpsert(true))
+	msg := ""
+	if cause != nil {
+		msg = cause.Error()
+	}
 
-	return err
-}
-
-// GetLastRestore returns last successfully finished restore
-// and nil if there is no such restore yet.
-func GetLastRestore(ctx context.Context, m connect.Client) (*RestoreMeta, error) {
-	r := &RestoreMeta{}
-
-	res := m.RestoresCollection().FindOne(
-		ctx,
-		bson.D{{"status", defs.StatusDone}},
-		options.FindOne().SetSort(bson.D{{"start_ts", -1}}),
-	)
-	if err := res.Err(); err != nil {
-		if errors.Is(err, mongo.ErrNoDocuments) {
-			return nil, errors.ErrNotFound
+	_, err := r.modify(ctx, name, func(meta *RestoreMeta) error {
+		for i := range meta.Replsets {
+			if meta.Replsets[i].Name == rsName {
+				meta.Replsets[i].Error = msg
+				meta.Replsets[i].Status = StatusError
+				return nil
+			}
 		}
-		return nil, errors.Wrap(err, "get")
-	}
-	err := res.Decode(r)
-	return r, errors.Wrap(err, "decode")
-}
 
-func AddRestoreRSMeta(ctx context.Context, m connect.Client, name string, rs RestoreReplset) error {
-	rs.LastTransitionTS = rs.StartTS
-	rs.Conditions = append(rs.Conditions, &Condition{
-		Timestamp: rs.StartTS,
-		Status:    rs.Status,
+		return ErrRSNotFound
 	})
-	_, err := m.RestoresCollection().UpdateOne(
-		ctx,
-		bson.D{{"name", name}},
-		bson.D{{"$addToSet", bson.M{"replsets": rs}}},
-	)
 
 	return err
 }
 
-func RestoreHB(ctx context.Context, m connect.Client, name string) error {
-	ts, err := topo.GetClusterTime(ctx, m)
-	if err != nil {
-		return errors.Wrap(err, "read cluster time")
+// SetRSDone moves the rsName section to the done status.
+// It returns ErrNotFound if no such restore exists and ErrRSNotFound if RS doesn't exist.
+func (r *Repo) SetRSDone(ctx context.Context, name, rsName string) error {
+	if rsName == "" {
+		return ErrNoRSName
 	}
 
-	_, err = m.RestoresCollection().UpdateOne(
-		ctx,
-		bson.D{{"name", name}},
-		bson.D{
-			{"$set", bson.M{"hb": ts}},
-		},
-	)
+	_, err := r.modify(ctx, name, func(meta *RestoreMeta) error {
+		for i := range meta.Replsets {
+			if meta.Replsets[i].Name == rsName {
+				meta.Replsets[i].Status = StatusDone
+				return nil
+			}
+		}
 
-	return errors.Wrap(err, "write into db")
-}
-
-
-
-func SetOplogTimestamps(ctx context.Context, m connect.Client, name string, start, end int64) error {
-	_, err := m.RestoresCollection().UpdateOne(
-		ctx,
-		bson.M{"name": name},
-		bson.M{"$set": bson.M{"start_pitr": start, "pitr": end}},
-	)
+		return ErrRSNotFound
+	})
 
 	return err
 }
 
-func RestoreList(ctx context.Context, m connect.Client, limit int64) ([]RestoreMeta, error) {
-	opt := options.Find().SetLimit(limit).SetSort(bson.D{{"start_ts", -1}})
-	cur, err := m.RestoresCollection().Find(ctx, bson.M{}, opt)
-	if err != nil {
-		return nil, errors.Wrap(err, "query")
+// modify applies fn to the restore metadata stored under name and writes the
+// result back.
+// Retrying the read-modify-write when a concurrent writer wins the race.
+func (r *Repo) modify(
+	ctx context.Context,
+	name string,
+	fn func(*RestoreMeta) error,
+) (*RestoreMeta, error) {
+	if name == "" {
+		return nil, ErrNoName
 	}
 
-	restores := []RestoreMeta{}
-	err = cur.All(ctx, &restores)
-	return restores, err
+	k := key(name)
+	for attempt := range maxModifyAttempts {
+		if attempt > 0 {
+			backoff(attempt)
+		}
+
+		resp, err := r.ccDB.Get(ctx, k)
+		if err != nil {
+			return nil, errors.Wrap(err, "get restore meta")
+		}
+		if len(resp.Kvs) == 0 {
+			return nil, ErrNotFound
+		}
+
+		meta := &RestoreMeta{}
+		if err := json.Unmarshal(resp.Kvs[0].Value, meta); err != nil {
+			return nil, errors.Wrap(err, "unmarshal restore meta")
+		}
+
+		if err := fn(meta); err != nil {
+			return nil, err
+		}
+
+		data, err := json.Marshal(meta)
+		if err != nil {
+			return nil, errors.Wrap(err, "marshal restore")
+		}
+
+		// document must still be at the revision it was read at
+		txnResp, err := r.ccDB.Txn(ctx).
+			If(clientv3.Compare(clientv3.ModRevision(k), "=", resp.Kvs[0].ModRevision)).
+			Then(clientv3.OpPut(k, string(data))).
+			Commit()
+		if err != nil {
+			return nil, errors.Wrap(err, "put restore meta")
+		}
+		if txnResp.Succeeded {
+			return meta, nil
+		}
+	}
+
+	return nil, ErrConflict
 }
 
-*/
+// backoff waits before retrying a lost race randomly 5-200ms.
+func backoff(attempt int) {
+	shift := min(attempt-1, 16)
+	d := min(modifyBackoff<<shift, modifyMaxBackoff)
+
+	time.Sleep(rand.N(d))
+}
+
+// key resolves the restore name to its etcd key.
+func key(name string) string {
+	return keyPrefix + name
+}

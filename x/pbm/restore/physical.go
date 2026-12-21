@@ -47,6 +47,7 @@ import (
 var (
 	ErrInvalidOptions = errors.New("invalid restore options")
 )
+
 // todo: put this into phasesync
 // phasePrefix is the namespace the agents of one backup sync their phases in.
 func phasePrefix(phaseName string) string {
@@ -1770,10 +1771,11 @@ func (r *PhysRestore) prepareBackup(ctx context.Context, backupName string) erro
 	// }
 	//
 
-	err = r.repo.SetBackup(r.name, r.bcp.Name)
-	if err != nil {
-		return errors.Wrap(err, "set backup name")
-	}
+	// todo:
+	// err = r.repo.SetBackup(r.name, r.bcp.Name)
+	// if err != nil {
+	// 	return errors.Wrap(err, "set backup name")
+	// }
 
 	// todo: move validation befoer
 	if r.bcp.Status != backup.StatusDone {
