@@ -117,8 +117,7 @@ func (o *Options) validate() error {
 	return nil
 }
 
-// todo: rename
-type PhysRestore struct {
+type PhysSvc struct {
 	lg        *zap.Logger
 	ccDB      *clientv3.Client
 	repo      *Repo
@@ -159,7 +158,7 @@ type PhysRestore struct {
 	numParallelFiles int
 }
 
-func NewPhysical(
+func NewPhysSvc(
 	lg *zap.Logger,
 	ccDB *clientv3.Client,
 	restoreRepo *Repo,
@@ -170,8 +169,8 @@ func NewPhysical(
 	nodeConn *mongo.Client,
 	leadConn connect.Client,
 	agentID string,
-) *PhysRestore {
-	return &PhysRestore{
+) *PhysSvc {
+	return &PhysSvc{
 		lg:        lg.Named("restore"),
 		ccDB:      ccDB,
 		repo:      restoreRepo,
@@ -185,7 +184,7 @@ func NewPhysical(
 	}
 }
 
-func (r *PhysRestore) Start(ctx context.Context, opts Options) (*task.Task, error) {
+func (r *PhysSvc) Start(ctx context.Context, opts Options) (*task.Task, error) {
 	if err := opts.validate(); err != nil {
 		return nil, err
 	}
@@ -217,7 +216,7 @@ func newRestoreName() string {
 //   - The leader stores metadata in etcd.
 //
 //nolint:nonamedreturns
-func (r *PhysRestore) Run(
+func (r *PhysSvc) Run(
 	ctx context.Context,
 	name string,
 	groupSize int,
@@ -449,7 +448,7 @@ func (r *PhysRestore) Run(
 	return nil
 }
 
-func (s *PhysRestore) initMeta(
+func (s *PhysSvc) initMeta(
 	ctx context.Context,
 	name, backupName string,
 	startTime int64,
@@ -479,7 +478,7 @@ func (s *PhysRestore) initMeta(
 }
 
 // writeMeta dumps the restore metadata on the storage.
-func (r *PhysRestore) writeMeta(
+func (r *PhysSvc) writeMeta(
 	ctx context.Context,
 	lg *zap.Logger,
 	name string,
@@ -505,7 +504,7 @@ func (r *PhysRestore) writeMeta(
 	return nil
 }
 
-func (r *PhysRestore) initMongodOpts(ctx context.Context) error {
+func (r *PhysSvc) initMongodOpts(ctx context.Context) error {
 	var err error
 
 	r.nodeInfo, err = topo.GetNodeInfoExt(ctx, r.nodeConn)
@@ -574,7 +573,7 @@ func (r *PhysRestore) initMongodOpts(ctx context.Context) error {
 	return nil
 }
 
-func (r *PhysRestore) resolveCfgParams(cfg *config.Config, opts *Options) {
+func (r *PhysSvc) resolveCfgParams(cfg *config.Config, opts *Options) {
 	r.confOpts = cfg.Restore
 
 	r.mongod = "mongod" // run from $PATH by default
@@ -600,7 +599,7 @@ type files struct {
 	dbpath string
 }
 
-func (r *PhysRestore) closeStorages() {
+func (r *PhysSvc) closeStorages() {
 	//todo: provide logic
 	// storage.Close(r.bcpStg, r.log)
 	// r.bcpStg = nil
@@ -629,7 +628,7 @@ func peekTmpPort(current int) (int, error) {
 }
 
 // doFullCleanup is node's cleanup strategy for deleting the whole dbpath.
-func (r *PhysRestore) doFullCleanup() error {
+func (r *PhysSvc) doFullCleanup() error {
 	r.lg.Warn("apply full cleanup strategy")
 	err := removeAll(r.dbpath, r.lg, getInternalLogFileSkipRule())
 	if err != nil {
@@ -640,7 +639,7 @@ func (r *PhysRestore) doFullCleanup() error {
 	return errors.New("full cleanup applyed")
 }
 
-func (r *PhysRestore) flush(ctx context.Context) error {
+func (r *PhysSvc) flush(ctx context.Context) error {
 	r.lg.Debug("shutting down server")
 	rsStat, err := topo.GetReplsetStatus(ctx, r.nodeConn)
 	if err != nil {
@@ -697,7 +696,7 @@ func (r *PhysRestore) flush(ctx context.Context) error {
 	return nil
 }
 
-func (r *PhysRestore) authEnabled(ctx context.Context) (bool, error) {
+func (r *PhysSvc) authEnabled(ctx context.Context) (bool, error) {
 	var result struct {
 		Parsed struct {
 			Security struct {
@@ -718,7 +717,7 @@ func (r *PhysRestore) authEnabled(ctx context.Context) (bool, error) {
 
 // checkShutdownFails returns an error if mongod rejects {shutdown: 1}.
 // Without auth, MongoDB only accepts shutdown from localhost connections.
-func (r *PhysRestore) checkShutdownFails(ctx context.Context) error {
+func (r *PhysSvc) checkShutdownFails(ctx context.Context) error {
 	authOn, err := r.authEnabled(ctx)
 	if err != nil {
 		return err
@@ -779,7 +778,7 @@ func isNonRecoverableShutdownErr(err error) bool {
 
 // mongodShutdownTimeout returns configured (restore.timeouts.mongodShutdown)
 // or default timeout to wait for mongod shutdown.
-func (r *PhysRestore) mongodShutdownTimeout() time.Duration {
+func (r *PhysSvc) mongodShutdownTimeout() time.Duration {
 	if r.confOpts == nil {
 		return config.DefaultMongodShutdownTimeout
 	}
@@ -842,7 +841,7 @@ func waitMgoFreePort(p int) error {
 // waitToBecomePrimary pause execution until RS member becomes primary node.
 // Error is returned in case of timeout.
 // Unexpected error while getting node info is just logged.
-func (r *PhysRestore) waitToBecomePrimary(ctx context.Context, m *mongo.Client) error {
+func (r *PhysSvc) waitToBecomePrimary(ctx context.Context, m *mongo.Client) error {
 	tk := time.NewTicker(time.Second)
 	defer tk.Stop()
 
@@ -879,7 +878,7 @@ func (r *PhysRestore) waitToBecomePrimary(ctx context.Context, m *mongo.Client) 
 }
 
 // todo: reimplement this
-func (r *PhysRestore) getTSFromSyncFile(path string) (bson.Timestamp, error) {
+func (r *PhysSvc) getTSFromSyncFile(path string) (bson.Timestamp, error) {
 	// res, err := r.stg.SourceReader(path + "." + string(defs.StatusExtTS))
 	// if err != nil {
 	// 	return bson.Timestamp{}, errors.Wrap(err, "get timestamp")
@@ -914,7 +913,7 @@ func (r *PhysRestore) getTSFromSyncFile(path string) (bson.Timestamp, error) {
 
 // patchSysData performs system files/collections related patching data files.
 // It uses a few mongod restarts during that process.
-func (r *PhysRestore) patchSysData(
+func (r *PhysSvc) patchSysData(
 	pitr bson.Timestamp,
 	stats *phys.RestoreShardStat,
 ) error {
@@ -950,7 +949,7 @@ var rmFromDatadir = map[string]struct{}{
 }
 
 // removes obsolete files from the datadir
-func (r *PhysRestore) cleanupDatadir(bcpFiles []backup.File) error {
+func (r *PhysSvc) cleanupDatadir(bcpFiles []backup.File) error {
 	var rm func(f string) bool
 
 	needFiles := bcpFiles
@@ -1018,7 +1017,7 @@ type copyOp struct {
 // planCopyFiles walks r.files in restore order (base -> target) and groups
 // every copy operation by its destination file. The grouping is what makes
 // parallel copying safe, across jobs the destinations differ so they don't race.
-func (r *PhysRestore) planCopyFiles(setName string) []copyFileJob {
+func (r *PhysSvc) planCopyFiles(setName string) []copyFileJob {
 	var jobs []copyFileJob
 	idxByDst := make(map[string]int)
 
@@ -1058,7 +1057,7 @@ func (r *PhysRestore) planCopyFiles(setName string) []copyFileJob {
 	return jobs
 }
 
-func (r *PhysRestore) copyFiles() error {
+func (r *PhysSvc) copyFiles() error {
 	setName := MakeReverseRSMapFunc(r.rsMap)(r.nodeInfo.SetName)
 	jobs := r.planCopyFiles(setName)
 
@@ -1126,7 +1125,7 @@ func (r *PhysRestore) copyFiles() error {
 }
 
 // copyFile copies file from the storage into local FS.
-func (r *PhysRestore) copyFile(src, dst string, fMeta backup.File, cType compress.CompressionType, cpbuf []byte) error {
+func (r *PhysSvc) copyFile(src, dst string, fMeta backup.File, cType compress.CompressionType, cpbuf []byte) error {
 	r.lg.Info(
 		"copying file",
 		zap.String("src", src),
@@ -1179,7 +1178,7 @@ func (r *PhysRestore) copyFile(src, dst string, fMeta backup.File, cType compres
 	return nil
 }
 
-func (r *PhysRestore) getLasOpTime() (bson.Timestamp, error) {
+func (r *PhysSvc) getLasOpTime() (bson.Timestamp, error) {
 	err := r.startMongo("--dbpath", r.dbpath,
 		"--setParameter", "disableLogicalSessionCacheRefresh=true")
 	if err != nil {
@@ -1216,7 +1215,7 @@ func (r *PhysRestore) getLasOpTime() (bson.Timestamp, error) {
 	return ts, err
 }
 
-func (r *PhysRestore) prepareData() error {
+func (r *PhysSvc) prepareData() error {
 	err := r.startMongo("--dbpath", r.dbpath,
 		"--setParameter", "disableLogicalSessionCacheRefresh=true")
 	if err != nil {
@@ -1271,7 +1270,7 @@ func (r *PhysRestore) prepareData() error {
 	return r.shutdown(c)
 }
 
-func (r *PhysRestore) shutdown(c *mongo.Client) error {
+func (r *PhysSvc) shutdown(c *mongo.Client) error {
 	timeout := r.mongodShutdownTimeout()
 	err := shutdownImpl(c, r.dbpath, false, r.tmpPort, timeout)
 	if err != nil {
@@ -1310,7 +1309,7 @@ func shutdownImpl(c *mongo.Client, dbpath string, force bool, port int, timeout 
 	return nil
 }
 
-func (r *PhysRestore) recoverStandaloneFromOplog() error {
+func (r *PhysSvc) recoverStandaloneFromOplog() error {
 	err := r.startMongo("--dbpath", r.dbpath,
 		"--setParameter", "recoverFromOplogAsStandalone=true",
 		"--setParameter", "takeUnstableCheckpointOnShutdown=true")
@@ -1326,7 +1325,7 @@ func (r *PhysRestore) recoverStandaloneFromOplog() error {
 	return r.shutdown(c)
 }
 
-func (r *PhysRestore) resetRS() error {
+func (r *PhysSvc) resetRS() error {
 	err := r.startMongo("--dbpath", r.dbpath,
 		"--setParameter", "disableLogicalSessionCacheRefresh=true",
 		"--setParameter", "skipShardingConfigurationChecks=true")
@@ -1454,7 +1453,7 @@ func (r *PhysRestore) resetRS() error {
 	return r.shutdown(c)
 }
 
-func (r *PhysRestore) getShardMapping(bcp *backup.BackupMeta) map[string]string {
+func (r *PhysSvc) getShardMapping(bcp *backup.BackupMeta) map[string]string {
 	source := make(map[string]string)
 	if bcp != nil && bcp.ShardRemap != nil {
 		for i := range bcp.Replsets {
@@ -1532,7 +1531,7 @@ func tryConn(port int, logpath string) (*mongo.Client, error) {
 	return nil, errors.Errorf("failed to  connect after %d tries: %v", tryConnCount, err)
 }
 
-func (r *PhysRestore) startMongo(opts ...string) error {
+func (r *PhysSvc) startMongo(opts ...string) error {
 	// PBM-1779: disable TTL Monitor during restore (all mongod restarts)
 	opts = append(opts, []string{"--setParameter", "ttlMonitorEnabled=false"}...)
 
@@ -1574,7 +1573,7 @@ func (r *PhysRestore) startMongo(opts ...string) error {
 }
 
 // setTmpConf creates mongod tmp config file for patching data files.
-func (r *PhysRestore) setTmpConf(xopts *topo.MongodOpts) error {
+func (r *PhysSvc) setTmpConf(xopts *topo.MongodOpts) error {
 	opts := &topo.MongodOpts{}
 	opts.Storage = *topo.NewMongodOptsStorage()
 	if xopts != nil {
@@ -1621,7 +1620,7 @@ func (r *PhysRestore) setTmpConf(xopts *topo.MongodOpts) error {
 }
 
 // rmTmpConf removes mongod tmp config file created with setTmpConf.
-func (r *PhysRestore) rmTmpConf() {
+func (r *PhysSvc) rmTmpConf() {
 	if r.tmpConf == nil {
 		return
 	}
@@ -1651,7 +1650,7 @@ func (r *PhysRestore) rmTmpConf() {
 //
 // Additionally total uncompressed backup size for RS is callculated
 // in this method.
-func (r *PhysRestore) setBcpFiles(ctx context.Context) error {
+func (r *PhysSvc) setBcpFiles(ctx context.Context) error {
 	bcp := r.bcp
 
 	setName := MakeReverseRSMapFunc(r.rsMap)(r.nodeInfo.SetName)
@@ -1820,7 +1819,7 @@ func getRS(bcp *backup.BackupMeta, rs string) *backup.BackupReplset {
 	return nil
 }
 
-func (r *PhysRestore) prepareBackup(ctx context.Context, backupName string) error {
+func (r *PhysSvc) prepareBackup(ctx context.Context, backupName string) error {
 	var err error
 	r.bcp, err = r.bcpRepo.Get(ctx, backupName)
 	if err != nil {
@@ -1906,7 +1905,7 @@ func (r *PhysRestore) prepareBackup(ctx context.Context, backupName string) erro
 // the backup's version
 //
 //nolint:nonamedreturns
-func (r *PhysRestore) checkMongod(needVersion string) (version string, err error) {
+func (r *PhysSvc) checkMongod(needVersion string) (version string, err error) {
 	cmd := exec.Command(r.mongod, "--version")
 
 	stderr := &bytes.Buffer{}
@@ -1933,7 +1932,7 @@ func (r *PhysRestore) checkMongod(needVersion string) (version string, err error
 }
 
 // MarkFailed sets the restore and rs state as failed with the given message
-func (r *PhysRestore) MarkFailed(e error) {
+func (r *PhysSvc) MarkFailed(e error) {
 	// r.log.Error("mark error during restore: %v", e)
 	//
 	// err := storage.RetryableWrite(r.stg,
@@ -1963,7 +1962,7 @@ func (r *PhysRestore) MarkFailed(e error) {
 	// }
 }
 
-func (r *PhysRestore) MarkAsFallback() error {
+func (r *PhysSvc) MarkAsFallback() error {
 	// 	r.log.Debug("set fallback error on cluster level")
 	// 	err := storage.RetryableWrite(r.stg,
 	// 		r.syncPathCluster+"."+string(defs.StatusError), errStatus(errors.New("fallback is applied")))
@@ -2019,7 +2018,7 @@ func GetMongodConfig(mongodCfg string) (*topo.MongodOpts, error) {
 // todo: implement this
 // GetNumParallelFiles is the number of files to copy concurrently during
 // physical restore. Defaults to 1 (sequential) when unset in the config.
-func (r *PhysRestore) GetNumParallelFiles() int {
+func (r *PhysSvc) GetNumParallelFiles() int {
 	// if r.bcpStg.Type() != storage.Filesystem {
 	// 	// there's no parallelism for cloud storage on this level
 	// 	return 1
