@@ -11,6 +11,7 @@ import (
 	"github.com/percona/percona-backup-mongodb/x/pbm/disco"
 	"github.com/percona/percona-backup-mongodb/x/pbm/errors"
 	"github.com/percona/percona-backup-mongodb/x/pbm/etcd"
+	"github.com/percona/percona-backup-mongodb/x/pbm/restore"
 	"github.com/percona/percona-backup-mongodb/x/pbm/status"
 	"github.com/percona/percona-backup-mongodb/x/pbm/task"
 )
@@ -48,24 +49,42 @@ func RunWorkerAgent(
 	}
 	defer ccDB.Close()
 
+	backupRepo := backup.New(ccDB)
+
 	statusSvc.SetPublisher(d)
 	statusSvc.SetRepo(status.NewRepo(ccDB))
 	go statusSvc.Run(ctx)
 
-	backupRepo := backup.New(ccDB)
 	configSvc := config.New(ccDB, backup.NewStorageResyncer(lg, backupRepo))
-	physSvc := backup.NewPhysSvc(
+	composer := task.NewComposer(lg, ccDB, task.NewScheduler(statusSvc, configSvc))
+
+	backupSvc := backup.NewPhysSvc(
 		lg,
 		ccDB,
 		backupRepo,
 		statusSvc,
 		configSvc,
-		task.NewComposer(lg, ccDB, task.NewScheduler(statusSvc, configSvc)),
+		composer,
 		ac.NodeConn,
 		ac.LeadConn,
 		ac.Name,
 	)
-	inbox := task.NewInbox(lg, ccDB, ac.Name, physSvc)
+
+	restoreRepo := restore.New(ccDB)
+	restoreSvc := restore.NewPhysSvc(
+		lg,
+		ccDB,
+		restoreRepo,
+		backupRepo,
+		statusSvc,
+		configSvc,
+		composer,
+		ac.NodeConn,
+		ac.LeadConn,
+		ac.Name,
+	)
+
+	inbox := task.NewInbox(lg, ccDB, ac.Name, backupSvc, restoreSvc)
 	go func() {
 		lg.Info("run inbox")
 		if err := inbox.Run(ctx); err != nil {

@@ -12,6 +12,7 @@ import (
 	"github.com/percona/percona-backup-mongodb/x/pbm/disco"
 	"github.com/percona/percona-backup-mongodb/x/pbm/errors"
 	"github.com/percona/percona-backup-mongodb/x/pbm/etcd"
+	"github.com/percona/percona-backup-mongodb/x/pbm/restore"
 	"github.com/percona/percona-backup-mongodb/x/pbm/status"
 	"github.com/percona/percona-backup-mongodb/x/pbm/task"
 )
@@ -56,21 +57,44 @@ func RunCtrlAgent(
 	lg.Info("started control collection db")
 
 	backupRepo := backup.New(etcdSrv.Client())
+
 	storageResyncer := backup.NewStorageResyncer(lg, backupRepo)
 	configSvc := config.New(etcdSrv.Client(), storageResyncer)
-	physSvc := backup.NewPhysSvc(
+	composer := task.NewComposer(lg, etcdSrv.Client(), task.NewScheduler(statusSvc, configSvc))
+
+	backupSvc := backup.NewPhysSvc(
 		lg,
 		etcdSrv.Client(),
 		backupRepo,
 		statusSvc,
 		configSvc,
-		task.NewComposer(lg, etcdSrv.Client(), task.NewScheduler(statusSvc, configSvc)),
+		composer,
 		ac.NodeConn,
 		ac.LeadConn,
 		ac.Name,
 	)
 
-	inbox := task.NewInbox(lg, etcdSrv.Client(), ac.Name, physSvc)
+	restoreRepo := restore.New(etcdSrv.Client())
+	restoreSvc := restore.NewPhysSvc(
+		lg,
+		etcdSrv.Client(),
+		restoreRepo,
+		backupRepo,
+		statusSvc,
+		configSvc,
+		composer,
+		ac.NodeConn,
+		ac.LeadConn,
+		ac.Name,
+	)
+
+	inbox := task.NewInbox(
+		lg,
+		etcdSrv.Client(),
+		ac.Name,
+		backupSvc,
+		restoreSvc,
+	)
 	go func() {
 		lg.Info("run inbox")
 		if err := inbox.Run(ctx); err != nil {
@@ -86,7 +110,7 @@ func RunCtrlAgent(
 
 	apiSrv := api.Start(
 		api.Config{Port: cfg.APISrvPort},
-		api.NewRouter(lg, statusSvc, configSvc, backupRepo, physSvc),
+		api.NewRouter(lg, statusSvc, configSvc, backupRepo, backupSvc),
 	)
 	lg.Info("started REST API", zap.Int("port", cfg.APISrvPort))
 

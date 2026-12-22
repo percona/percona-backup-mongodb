@@ -18,22 +18,36 @@ type Backuper interface {
 	Run(ctx context.Context, name string, groupSize int, isLeader bool, opts json.RawMessage) error
 }
 
+// Restorer runs the restore when inbox item is scheduled for this agent.
+type Restorer interface {
+	Run(ctx context.Context, name string, groupSize int, isLeader bool, opts json.RawMessage) error
+}
+
 // Inbox watches one agent's inbox and runs the items it finds there.
 // Every agent (worker and ctrl-agent) runs one.
 type Inbox struct {
 	lg      *zap.Logger
 	ccDB    *clientv3.Client
-	agentID string
 	backup  Backuper
+	restore Restorer
+
+	agentID string
 }
 
 // NewInbox creates the inbox watcher for the agent named agentID.
-func NewInbox(lg *zap.Logger, ccDB *clientv3.Client, agentID string, backup Backuper) *Inbox {
+func NewInbox(
+	lg *zap.Logger,
+	ccDB *clientv3.Client,
+	agentID string,
+	backup Backuper,
+	restore Restorer,
+) *Inbox {
 	return &Inbox{
 		lg:      lg.Named("inbox"),
 		ccDB:    ccDB,
 		agentID: agentID,
 		backup:  backup,
+		restore: restore,
 	}
 }
 
@@ -83,6 +97,8 @@ func (i *Inbox) handle(ctx context.Context, value []byte, lease clientv3.LeaseID
 	switch a.Type {
 	case TaskBackup:
 		i.runBackup(ctx, a, lease)
+	case TaskRestore:
+		i.runRestore(ctx, a, lease)
 	default:
 		i.lg.Warn("unknown task type", zap.String("type", string(a.Type)))
 	}
@@ -103,6 +119,23 @@ func (i *Inbox) runBackup(ctx context.Context, a InboxItem, lease clientv3.Lease
 		return
 	}
 	lg.Info("backup is processed")
+}
+
+// runRestore keeps the task's lease alive for as long as the work takes.
+func (i *Inbox) runRestore(ctx context.Context, a InboxItem, lease clientv3.LeaseID) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	lg := i.lg.With(zap.String("restore", a.Task), zap.Bool("leader", a.IsLeader))
+
+	i.keepAlive(ctx, lg, lease)
+
+	lg.Info("starting restore")
+	if err := i.restore.Run(ctx, a.Task, a.GroupSize, a.IsLeader, a.Options); err != nil {
+		lg.Error("restore failed", zap.Error(err))
+		return
+	}
+	lg.Info("restore is processed")
 }
 
 // keepAlive renews the task's lease until ctx is canceled. Every participant
