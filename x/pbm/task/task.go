@@ -6,6 +6,8 @@
 //
 //	/pbm/tasks/backups/<backup-name>          the cluster-wide backup task
 //	/pbm/tasks/inbox/<agent-id>/<backup-name> one agent's inbox item
+//	/pbm/tasks/restores/<restore-name>        the cluster-wide restore task
+//	/pbm/tasks/inbox/<agent-id>/<restore-name> one agent's inbox item
 //
 // All keys of a single backup share one lease, which the participating agents
 // keep alive while they work. When every agent is gone the lease expires and
@@ -15,8 +17,9 @@ package task
 import "encoding/json"
 
 const (
-	backupsPrefix = "/pbm/tasks/backups/"
-	inboxPrefix   = "/pbm/tasks/inbox/"
+	backupsPrefix  = "/pbm/tasks/backups/"
+	restoresPrefix = "/pbm/tasks/restores/"
+	inboxPrefix    = "/pbm/tasks/inbox/"
 )
 
 // Task is the cluster-wide record of a running backup or restore. It is the trace
@@ -53,6 +56,11 @@ type InboxItem struct {
 // backupKey resolves the backup name to the task key.
 func backupKey(name string) string {
 	return backupsPrefix + name
+}
+
+// restoreKey resolves the restore name to the task key.
+func restoreKey(name string) string {
+	return restoresPrefix + name
 }
 
 // inboxKey resolves an agent's inbox item for the named backup.

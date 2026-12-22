@@ -3,6 +3,7 @@ package task
 import (
 	"cmp"
 	"context"
+	"maps"
 	"slices"
 
 	"github.com/percona/percona-backup-mongodb/x/pbm/config"
@@ -105,6 +106,75 @@ func resolveForBackup(members []status.AgentInfo, prio config.Priority) ([]strin
 	if leader == "" {
 		return nil, "", errors.Wrap(ErrNoAgents, "no leader: config server replica set not found")
 	}
+
+	return agents, leader, nil
+}
+
+// ResolveAgentsForRestore picks the agents of all data-bearing nodes in the
+// cluster to run the restore.
+// It also returns restore leader as the second parameter.
+func (s *Scheduler) ResolveAgentsForRestore() ([]string, string, error) {
+	return resolveForRestore(s.statusSvc.GetAllMembers())
+}
+
+// resolveForRestore picks every data-bearing node known to members. Arbiters
+// hold no data, so they are left out.
+// A single unsuitable node fails the whole resolution: a node skipped by the
+// restore would keep its old data.
+// Every replica set needs a primary, because the primary records the replica
+// set's part of the restore metadata. The leader is the primary of the config
+// server replica set, or of the only replica set in a non-sharded cluster.
+func resolveForRestore(members []status.AgentInfo) ([]string, string, error) {
+	var agents []string
+	var leader string
+	primaries := make(map[string]string) // replica set name to its primary, empty if not found
+	for _, m := range members {
+		mi := m.MongoInfo
+		if mi.SetName == "" {
+			if m.Alive && !m.AgentStatus.OK {
+				// its mongod may belong to the cluster, we just don't know it yet
+				return nil, "", errors.Wrapf(
+					ErrNoAgents,
+					"agent %q: unknown replica set: %s",
+					m.Name,
+					m.AgentStatus.Err,
+				)
+			}
+			// agent with no mongod attached
+			continue
+		}
+		if _, ok := primaries[mi.SetName]; !ok {
+			// keep the replica set known even if it has only arbiters
+			primaries[mi.SetName] = ""
+		}
+		if mi.ArbiterOnly {
+			continue
+		}
+		if !isSuitable(m) {
+			return nil, "", errors.Wrapf(ErrNoAgents, "replica set %q: agent %q is not ready", mi.SetName, m.Name)
+		}
+		agents = append(agents, m.Name)
+
+		if mi.IsPrimary {
+			primaries[mi.SetName] = m.Name
+			if mi.ConfigSvr || !mi.Sharded {
+				leader = m.Name
+			}
+		}
+	}
+	if len(primaries) == 0 {
+		return nil, "", errors.Wrap(ErrNoAgents, "no replica sets found")
+	}
+
+	for _, rs := range slices.Sorted(maps.Keys(primaries)) {
+		if primaries[rs] == "" {
+			return nil, "", errors.Wrapf(ErrNoAgents, "replica set %q: no primary", rs)
+		}
+	}
+	if leader == "" {
+		return nil, "", errors.Wrap(ErrNoAgents, "no leader: config server replica set not found")
+	}
+	slices.Sort(agents)
 
 	return agents, leader, nil
 }
