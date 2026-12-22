@@ -19,10 +19,10 @@ const (
 	inboxPrefix   = "/pbm/tasks/inbox/"
 )
 
-// BackupTask is the cluster-wide record of a running backup. It is the trace
-// the composer leaves in the control state so the rest of the cluster can
-// tell which backup runs and who takes part in it.
-type BackupTask struct {
+// Task is the cluster-wide record of a running backup or restore. It is the trace
+// the composer leaves in the CC DB so the rest of the cluster can
+// tell which task runs and who takes part in it.
+type Task struct {
 	Name string `json:"name"`
 	// Agents are the agents taking part in the backup, one per replica set.
 	Agents []string `json:"agents"`

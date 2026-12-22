@@ -124,8 +124,7 @@ type PhysSvc struct {
 	bcpRepo   *backup.Repo
 	configSvc *config.Svc
 	statusSvc *status.Svc
-
-	composer *task.Composer
+	composer  *task.Composer
 
 	leadConn connect.Client
 	nodeConn *mongo.Client
@@ -138,10 +137,8 @@ type PhysSvc struct {
 	rsConf  *topo.RSConfig    // original replset config
 	shards  map[string]string // original shards list on config server
 	cfgConn string            // shardIdentity configsvrConnectionString
-	startTS int64
 	secOpts *topo.MongodOptsSec
 
-	name      string
 	nodeInfo  *topo.NodeInfo
 	stg       storage.Storage
 	bcp       *backup.BackupMeta
@@ -230,9 +227,6 @@ func (r *PhysSvc) Run(
 	if r.nodeConn == nil || r.leadConn == nil {
 		return backup.ErrNotAttached
 	}
-
-	r.name = name
-	r.startTS = startTime.Unix()
 
 	agent, err := r.statusSvc.GetMember(r.agentID)
 	if err != nil {

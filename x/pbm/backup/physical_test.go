@@ -156,7 +156,7 @@ func TestResolveFirstLastWriteForCluster(t *testing.T) {
 }
 
 func TestRunNotAttached(t *testing.T) {
-	s := NewPhysSvc(zap.NewNop(), nil, nil, nil, nil, nil, nil, "agent", nil)
+	s := NewPhysSvc(zap.NewNop(), nil, nil, nil, nil, nil, nil, nil, "agent")
 
 	err := s.Run(context.Background(), "backup", 1, true, nil)
 	if !errors.Is(err, ErrNotAttached) {

@@ -44,7 +44,7 @@ func NewComposer(lg *zap.Logger, ccDB *clientv3.Client, scheduler *Scheduler) *C
 // It returns as soon as the work is delegated; the backup itself runs on the
 // agents.
 // opts are the caller's backup options, composer only carries them over to the agents.
-func (c *Composer) Backup(ctx context.Context, name string, opts any) (*BackupTask, error) {
+func (c *Composer) Backup(ctx context.Context, name string, opts any) (*Task, error) {
 	lg := c.lg.With(zap.String("backup", name))
 
 	rawOpts, err := json.Marshal(opts)
@@ -57,7 +57,7 @@ func (c *Composer) Backup(ctx context.Context, name string, opts any) (*BackupTa
 		return nil, errors.Wrap(err, "resolve backup agents")
 	}
 
-	t := &BackupTask{
+	t := &Task{
 		Name:      name,
 		Agents:    agents,
 		Leader:    leader,
@@ -114,4 +114,9 @@ func (c *Composer) revoke(ctx context.Context, lg *zap.Logger, id clientv3.Lease
 	if _, err := c.ccDB.Revoke(ctx, id); err != nil {
 		lg.Warn("revoke lease", zap.Int64("lease", int64(id)), zap.Error(err))
 	}
+}
+
+func (c *Composer) Restore(ctx context.Context, name string, opts any) (*Task, error) {
+	// todo: add implementation
+	return nil, nil
 }

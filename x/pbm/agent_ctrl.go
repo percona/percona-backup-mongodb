@@ -62,12 +62,12 @@ func RunCtrlAgent(
 		lg,
 		etcdSrv.Client(),
 		backupRepo,
-		ac.NodeConn,
-		ac.LeadConn,
 		statusSvc,
 		configSvc,
-		ac.Name,
 		task.NewComposer(lg, etcdSrv.Client(), task.NewScheduler(statusSvc, configSvc)),
+		ac.NodeConn,
+		ac.LeadConn,
+		ac.Name,
 	)
 
 	inbox := task.NewInbox(lg, etcdSrv.Client(), ac.Name, physSvc)

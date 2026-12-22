@@ -80,17 +80,17 @@ const (
 // - on the web API server, it starts the backup cluster-wide,
 // - every agent involved in backup executes backup core logic from Run method.
 type PhysSvc struct {
-	lg      *zap.Logger
-	ccDB    *clientv3.Client
-	repo    *Repo
-	agentID string
+	lg        *zap.Logger
+	ccDB      *clientv3.Client
+	repo      *Repo
+	statusSvc *status.Svc
+	configSvc *config.Svc
+	composer  *task.Composer
 
 	nodeConn *mongo.Client
 	leadConn connect.Client
 
-	statusSvc *status.Svc
-	configSvc *config.Svc
-	composer  *task.Composer
+	agentID string
 }
 
 // NewPhysSvc creates the physical backup service.
@@ -98,12 +98,12 @@ func NewPhysSvc(
 	lg *zap.Logger,
 	ccDB *clientv3.Client,
 	repo *Repo,
-	nodeConn *mongo.Client,
-	leadConn connect.Client,
 	statusSvc *status.Svc,
 	configSvc *config.Svc,
-	agentID string,
 	composer *task.Composer,
+	nodeConn *mongo.Client,
+	leadConn connect.Client,
+	agentID string,
 ) *PhysSvc {
 	return &PhysSvc{
 		lg:        lg.Named("backup"),
@@ -128,7 +128,7 @@ type Options struct {
 
 // Start begins a new physical backup and returns as soon as the work is delegated.
 // Backup itself runs on the agents.
-func (s *PhysSvc) Start(ctx context.Context, opts Options) (*task.BackupTask, error) {
+func (s *PhysSvc) Start(ctx context.Context, opts Options) (*task.Task, error) {
 	if err := opts.validate(); err != nil {
 		return nil, err
 	}
@@ -154,6 +154,7 @@ func (o *Options) validate() error {
 		return errors.Wrapf(ErrInvalidOptions,
 			"number of parallel files %d: must be positive", o.NumParallelFiles)
 	case o.NumParallelFiles == 0:
+		// todo: will this work if pbm's config is specified
 		o.NumParallelFiles = defaultNumParallelFiles
 	}
 

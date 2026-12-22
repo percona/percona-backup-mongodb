@@ -58,12 +58,12 @@ func RunWorkerAgent(
 		lg,
 		ccDB,
 		backupRepo,
-		ac.NodeConn,
-		ac.LeadConn,
 		statusSvc,
 		configSvc,
-		ac.Name,
 		task.NewComposer(lg, ccDB, task.NewScheduler(statusSvc, configSvc)),
+		ac.NodeConn,
+		ac.LeadConn,
+		ac.Name,
 	)
 	inbox := task.NewInbox(lg, ccDB, ac.Name, physSvc)
 	go func() {
