@@ -110,7 +110,15 @@ func RunCtrlAgent(
 
 	apiSrv := api.Start(
 		api.Config{Port: cfg.APISrvPort},
-		api.NewRouter(lg, statusSvc, configSvc, backupRepo, backupSvc),
+		api.NewRouter(
+			lg,
+			statusSvc,
+			configSvc,
+			backupRepo,
+			backupSvc,
+			restoreRepo,
+			restoreSvc,
+		),
 	)
 	lg.Info("started REST API", zap.Int("port", cfg.APISrvPort))
 

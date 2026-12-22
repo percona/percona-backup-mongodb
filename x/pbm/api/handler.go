@@ -8,6 +8,7 @@ import (
 
 	"github.com/percona/percona-backup-mongodb/x/pbm/backup"
 	"github.com/percona/percona-backup-mongodb/x/pbm/config"
+	"github.com/percona/percona-backup-mongodb/x/pbm/restore"
 	"github.com/percona/percona-backup-mongodb/x/pbm/status"
 )
 
@@ -17,14 +18,17 @@ func NewRouter(
 	statusSvc *status.Svc,
 	configSvc *config.Svc,
 	backupRepo *backup.Repo,
-	physSvc *backup.PhysSvc,
+	backupSvc *backup.PhysSvc,
+	restoreRepo *restore.Repo,
+	restoreSvc *restore.PhysSvc,
 ) http.Handler {
 	lg = lg.Named("api")
 	mux := http.NewServeMux()
 
 	newStatusHandler(lg, statusSvc).registerRoutes(mux)
 	newConfigHandler(lg, configSvc).registerRoutes(mux)
-	newBackupHandler(lg, backupRepo, physSvc).registerRoutes(mux)
+	newBackupHandler(lg, backupRepo, backupSvc).registerRoutes(mux)
+	newRestoreHandler(lg, restoreRepo, restoreSvc).registerRoutes(mux)
 
 	return leaderOnly(lg, statusSvc, mux)
 }
