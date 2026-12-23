@@ -191,11 +191,21 @@ type restoreCfg struct {
 	numParallelFiles int
 }
 
-
-
 func (r *PhysSvc) Start(ctx context.Context, opts Options) (*task.Task, error) {
 	if err := opts.validate(); err != nil {
 		return nil, err
+	}
+
+	// do backup validation
+	bcp, err := r.bcpRepo.Get(ctx, opts.BackupName)
+	if err != nil {
+		if errors.Is(err, backup.ErrNotFound) {
+			return nil, errors.Wrapf(ErrInvalidOptions, "backup %q not found", opts.BackupName)
+		}
+		return nil, errors.Wrap(err, "get backup metadata")
+	}
+	if err := checkBackup(bcp); err != nil {
+		return nil, errors.Wrap(ErrInvalidOptions, err.Error())
 	}
 
 	return r.composer.Restore(ctx, newRestoreName(), opts)
@@ -380,7 +390,6 @@ func (r *PhysSvc) Run(
 	if err != nil {
 		return err
 	}
-	bData.restoreTS = bData.bcp.LastWriteTS
 
 	// todo: turn off pitr, slicer shold be stop during restore
 
@@ -514,6 +523,7 @@ func (r *PhysSvc) initMongodOpts(ctx context.Context) (*mongoCfg, error) {
 	mCfg := &mongoCfg{}
 	var err error
 
+	// todo: maybe remove nodeInfo
 	mCfg.nodeInfo, err = topo.GetNodeInfoExt(ctx, r.nodeConn)
 	if err != nil {
 		return nil, errors.Wrap(err, "get node info")
@@ -572,10 +582,6 @@ func (r *PhysSvc) initMongodOpts(ctx context.Context) (*mongoCfg, error) {
 
 	mCfg.secOpts = opts.Security
 
-	// todo: missing those:
-	// rsMap:           rsMap,
-	// bufSize:         bufSize,
-
 	return mCfg, nil
 }
 
@@ -596,6 +602,10 @@ func (r *PhysSvc) resolveCfgParams(mCfg *mongoCfg, cfg *config.Config, opts *Opt
 	if opts.NumParallelFiles > 0 {
 		rCfg.numParallelFiles = opts.NumParallelFiles
 	}
+
+	// todo: missing those:
+	// rsMap:           rsMap,
+	// bufSize:         bufSize,
 
 	return rCfg
 }
@@ -625,7 +635,7 @@ func peekTmpPort(current int) (int, error) {
 		try = 150
 	)
 
-	for i := 0; i < try; i++ {
+	for range try {
 		p := current + rand.Intn(rng) + 1
 		ln, err := net.Listen("tcp", ":"+strconv.Itoa(p))
 		if err == nil {
@@ -1845,6 +1855,20 @@ func getRS(bcp *backup.BackupMeta, rs string) *backup.BackupReplset {
 	return nil
 }
 
+// checkBackup verifies, by its metadata only, that the backup can be restored.
+func checkBackup(bcp *backup.BackupMeta) error {
+	if bcp.Status != backup.StatusDone {
+		return errors.Errorf("backup wasn't successful: status: %s, error: %s", bcp.Status, bcp.Error)
+	}
+
+	if !version.CompatibleWith(bcp.PBMVersion, version.BreakingChangesMap[bcp.Type]) {
+		return errors.Errorf("backup version (v%s) is not compatible with PBM v%s",
+			bcp.PBMVersion, version.Current().Version)
+	}
+
+	return nil
+}
+
 func (r *PhysSvc) prepareBackup(
 	ctx context.Context,
 	stg storage.Storage,
@@ -1859,13 +1883,8 @@ func (r *PhysSvc) prepareBackup(
 		return nil, errors.Wrap(err, "get backup metadata")
 	}
 
-	if bData.bcp.Status != backup.StatusDone {
-		return nil, errors.Errorf("backup wasn't successful: status: %s, error: %s", bData.bcp.Status, bData.bcp.Error)
-	}
-
-	if !version.CompatibleWith(bData.bcp.PBMVersion, version.BreakingChangesMap[bData.bcp.Type]) {
-		return nil, errors.Errorf("backup version (v%s) is not compatible with PBM v%s",
-			bData.bcp.PBMVersion, version.Current().Version)
+	if err := checkBackup(bData.bcp); err != nil {
+		return nil, err
 	}
 
 	mgoV, err := version.GetMongoVersion(ctx, r.nodeConn)
@@ -1894,6 +1913,8 @@ func (r *PhysSvc) prepareBackup(
 	if err != nil {
 		return nil, errors.Wrap(err, "get data for restore")
 	}
+
+	bData.restoreTS = bData.bcp.LastWriteTS
 
 	// todo: not necessary probably
 	s, err := topo.ClusterMembers(ctx, r.leadConn.MongoClient())
