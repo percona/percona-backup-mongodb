@@ -520,11 +520,8 @@ func (r *PhysSvc) writeMeta(
 }
 
 func (r *PhysSvc) initMongodOpts(ctx context.Context) (*mongoCfg, error) {
-	mCfg := &mongoCfg{}
-	var err error
-
 	// todo: maybe remove nodeInfo
-	mCfg.nodeInfo, err = topo.GetNodeInfoExt(ctx, r.nodeConn)
+	nodeInfo, err := topo.GetNodeInfoExt(ctx, r.nodeConn)
 	if err != nil {
 		return nil, errors.Wrap(err, "get node info")
 	}
@@ -533,13 +530,13 @@ func (r *PhysSvc) initMongodOpts(ctx context.Context) (*mongoCfg, error) {
 	if err != nil {
 		return nil, errors.Wrap(err, "get mongo options")
 	}
-	mCfg.dbpath = opts.Storage.DBpath
-	if mCfg.dbpath == "" {
-		switch mCfg.nodeInfo.ReplsetRole() {
+	dbpath := opts.Storage.DBpath
+	if dbpath == "" {
+		switch nodeInfo.ReplsetRole() {
 		case topo.RoleConfigSrv:
-			mCfg.dbpath = defaultCSRSdbpath
+			dbpath = defaultCSRSdbpath
 		default:
-			mCfg.dbpath = defaultRSdbpath
+			dbpath = defaultRSdbpath
 		}
 	}
 
@@ -547,42 +544,50 @@ func (r *PhysSvc) initMongodOpts(ctx context.Context) (*mongoCfg, error) {
 		opts.Net.Port = defaultPort
 	}
 
-	mCfg.rsConf, err = topo.GetReplSetConfig(ctx, r.nodeConn)
+	rsConf, err := topo.GetReplSetConfig(ctx, r.nodeConn)
 	if err != nil {
 		return nil, errors.Wrap(err, "get replset config")
 	}
 
-	if mCfg.nodeInfo.IsSharded() {
+	var shards map[string]string
+	var cfgConn string
+	if nodeInfo.IsSharded() {
 		ss, err := topo.ClusterMembers(ctx, r.leadConn.MongoClient())
 		if err != nil {
 			return nil, errors.Wrap(err, "get shards")
 		}
 
-		mCfg.shards = make(map[string]string)
+		shards = make(map[string]string)
 		for _, s := range ss {
-			mCfg.shards[s.ID] = s.Host
+			shards[s.ID] = s.Host
 		}
 
-		if mCfg.nodeInfo.ReplsetRole() != topo.RoleConfigSrv {
-			mCfg.cfgConn, err = topo.ConfSvrConn(ctx, r.nodeConn)
+		if nodeInfo.ReplsetRole() != topo.RoleConfigSrv {
+			cfgConn, err = topo.ConfSvrConn(ctx, r.nodeConn)
 			if err != nil {
 				return nil, errors.Wrap(err, "get configsvrConnectionString")
 			}
 		}
 	}
 
-	if mCfg.nodeInfo.SetName == "" {
+	if nodeInfo.SetName == "" {
 		return nil, errors.New("undefined replica set")
 	}
 
-	mCfg.tmpPort, err = peekTmpPort(opts.Net.Port)
+	tmpPort, err := peekTmpPort(opts.Net.Port)
 	if err != nil {
 		return nil, errors.Wrap(err, "peek tmp port")
 	}
 
-	mCfg.secOpts = opts.Security
-
-	return mCfg, nil
+	return &mongoCfg{
+		dbpath:   dbpath,
+		tmpPort:  tmpPort,
+		rsConf:   rsConf,
+		shards:   shards,
+		cfgConn:  cfgConn,
+		secOpts:  opts.Security,
+		nodeInfo: nodeInfo,
+	}, nil
 }
 
 func (r *PhysSvc) resolveCfgParams(mCfg *mongoCfg, cfg *config.Config, opts *Options) *restoreCfg {
@@ -1666,7 +1671,8 @@ func (r *PhysSvc) rmTmpConf(mCfg *mongoCfg) {
 	}
 }
 
-// Sets replset files that have to be copied to the target during the restore.
+// resolveBcpFiles returns the replset files that have to be copied to the target
+// during the restore.
 // For non-incremental backups it's just the content of backups files (data) and
 // journals. For the incrementals, it will gather files from preceding backups
 // traveling back in time from the target backup up to the closest base.
@@ -1680,33 +1686,31 @@ func (r *PhysSvc) rmTmpConf(mCfg *mongoCfg) {
 //
 // Additionally total uncompressed backup size for RS is callculated
 // in this method.
-func (r *PhysSvc) setBcpFiles(
+func (r *PhysSvc) resolveBcpFiles(
 	ctx context.Context,
 	stg storage.Storage,
 	mCfg *mongoCfg,
 	rCfg *restoreCfg,
-	bData *bcpData,
-) error {
-	bcp := bData.bcp
-
+	bcp *backup.BackupMeta,
+) ([]files, int64, error) {
 	setName := MakeReverseRSMapFunc(rCfg.rsMap)(mCfg.nodeInfo.SetName)
 	rs := getRS(bcp, setName)
 	if rs == nil {
-		return errors.Errorf("no data in the backup for the replica set %s", setName)
+		return nil, 0, errors.Errorf("no data in the backup for the replica set %s", setName)
 	}
 
 	if version.HasFilelistFile(bcp.PBMVersion) {
 		filelistPath := path.Join(bcp.Name, setName, backup.FilelistName)
 		rdr, err := stg.SourceReader(filelistPath)
 		if err != nil {
-			return errors.Wrapf(err, "open filelist %q", filelistPath)
+			return nil, 0, errors.Wrapf(err, "open filelist %q", filelistPath)
 		}
 		defer rdr.Close()
 
 		filelist, err := backup.ReadFilelist(rdr)
 		rdr.Close()
 		if err != nil {
-			return errors.Wrap(err, "parse filelist")
+			return nil, 0, errors.Wrap(err, "parse filelist")
 		}
 
 		rs.Files = filelist
@@ -1717,7 +1721,8 @@ func (r *PhysSvc) setBcpFiles(
 		targetFiles[f.Name] = false
 	}
 
-	bData.bcpSizeRS = rs.SizeUncompressed
+	var bcpFiles []files
+	bcpSizeRS := rs.SizeUncompressed
 
 	for {
 		data := files{
@@ -1746,12 +1751,12 @@ func (r *PhysSvc) setBcpFiles(
 			)
 		}
 
-		bData.files = append(bData.files, data)
+		bcpFiles = append(bcpFiles, data)
 
 		if bcp.SrcBackup == "" {
 			// if base backup doesn't have size, we cannot calculate total size
 			if rs.SizeUncompressed == 0 {
-				bData.bcpSizeRS = 0 // zero is used as the flag
+				bcpSizeRS = 0 // zero is used as the flag
 			}
 			break
 		}
@@ -1763,24 +1768,24 @@ func (r *PhysSvc) setBcpFiles(
 		var err error
 		bcp, err = r.bcpRepo.Get(ctx, bcp.SrcBackup)
 		if err != nil {
-			return errors.Wrapf(err, "get source backup")
+			return nil, 0, errors.Wrapf(err, "get source backup")
 		}
 		rs = getRS(bcp, setName)
-		bData.bcpSizeRS += rs.SizeUncompressed
+		bcpSizeRS += rs.SizeUncompressed
 
 		// todo: remove file list check, and extract this into method
 		if version.HasFilelistFile(bcp.PBMVersion) {
 			filelistPath := path.Join(bcp.Name, setName, backup.FilelistName)
 			rdr, err := stg.SourceReader(filelistPath)
 			if err != nil {
-				return errors.Wrapf(err, "open filelist %q", filelistPath)
+				return nil, 0, errors.Wrapf(err, "open filelist %q", filelistPath)
 			}
 			defer rdr.Close()
 
 			filelist, err := backup.ReadFilelist(rdr)
 			rdr.Close()
 			if err != nil {
-				return errors.Wrap(err, "parse filelist")
+				return nil, 0, errors.Wrap(err, "parse filelist")
 			}
 
 			rs.Files = filelist
@@ -1813,13 +1818,13 @@ func (r *PhysSvc) setBcpFiles(
 	}
 
 	if len(dirs) > 0 {
-		bData.files = append(bData.files, files{
+		bcpFiles = append(bcpFiles, files{
 			BcpName: bcpDir,
 			Data:    dirs,
 		})
 	}
 
-	return nil
+	return bcpFiles, bcpSizeRS, nil
 }
 
 // Checks if dbpath exists in the file name (affected by PBM-1058) and
@@ -1876,14 +1881,12 @@ func (r *PhysSvc) prepareBackup(
 	rCfg *restoreCfg,
 	backupName string,
 ) (*bcpData, error) {
-	bData := &bcpData{}
-	var err error
-	bData.bcp, err = r.bcpRepo.Get(ctx, backupName)
+	bcp, err := r.bcpRepo.Get(ctx, backupName)
 	if err != nil {
 		return nil, errors.Wrap(err, "get backup metadata")
 	}
 
-	if err := checkBackup(bData.bcp); err != nil {
+	if err := checkBackup(bcp); err != nil {
 		return nil, err
 	}
 
@@ -1895,12 +1898,12 @@ func (r *PhysSvc) prepareBackup(
 		return nil, errors.New("define mongo version: empty version")
 	}
 
-	if semver.Compare(majmin(bData.bcp.MongoVersion), majmin(mgoV.VersionString)) != 0 {
+	if semver.Compare(majmin(bcp.MongoVersion), majmin(mgoV.VersionString)) != 0 {
 		return nil, errors.Errorf("backup's Mongo version (%s) is not compatible with Mongo %s",
-			bData.bcp.MongoVersion, mgoV.VersionString)
+			bcp.MongoVersion, mgoV.VersionString)
 	}
 
-	mv, err := r.checkMongod(rCfg, bData.bcp.MongoVersion)
+	mv, err := r.checkMongod(rCfg, bcp.MongoVersion)
 	if err != nil {
 		return nil, errors.Wrap(err, "check mongod binary")
 	}
@@ -1909,12 +1912,10 @@ func (r *PhysSvc) prepareBackup(
 		zap.String("mongodBackupVer", mv),
 	)
 
-	err = r.setBcpFiles(ctx, stg, mCfg, rCfg, bData)
+	bcpFiles, bcpSizeRS, err := r.resolveBcpFiles(ctx, stg, mCfg, rCfg, bcp)
 	if err != nil {
 		return nil, errors.Wrap(err, "get data for restore")
 	}
-
-	bData.restoreTS = bData.bcp.LastWriteTS
 
 	// todo: not necessary probably
 	s, err := topo.ClusterMembers(ctx, r.leadConn.MongoClient())
@@ -1929,7 +1930,7 @@ func (r *PhysSvc) prepareBackup(
 	}
 
 	var nors []string
-	for _, sh := range bData.bcp.Replsets {
+	for _, sh := range bcp.Replsets {
 		if _, ok := fl[sh.Name]; !ok {
 			nors = append(nors, sh.Name)
 		}
@@ -1942,7 +1943,7 @@ func (r *PhysSvc) prepareBackup(
 	setName := mapRevRS(mCfg.nodeInfo.SetName)
 
 	var ok bool
-	for _, v := range bData.bcp.Replsets {
+	for _, v := range bcp.Replsets {
 		if v.Name == setName {
 			ok = true
 			break
@@ -1955,7 +1956,12 @@ func (r *PhysSvc) prepareBackup(
 		// return ErrNoDataForShard
 	}
 
-	return bData, nil
+	return &bcpData{
+		bcp:       bcp,
+		files:     bcpFiles,
+		bcpSizeRS: bcpSizeRS,
+		restoreTS: bcp.LastWriteTS,
+	}, nil
 }
 
 // ensure mongod for internal restarts is available and matches
