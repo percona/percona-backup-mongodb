@@ -256,31 +256,10 @@ func (r *PhysSvc) Run(
 	}
 	isSharded := agent.MongoInfo.Sharded
 
-	cfg, err := r.configSvc.Get(ctx, "")
-	if err != nil {
-		return errors.Wrap(err, "get pbm config")
-	}
-
-	stg, err := factory.Create(&cfg.Storage)
-	if err != nil {
-		return errors.Wrap(err, "get storage")
-	}
-	lg.Info(
-		"backup storage created",
-		zap.String("type", cfg.Storage.Typ()),
-		zap.String("path", cfg.Storage.Path()),
-	)
-
-	mCfg, err := r.initMongodOpts(ctx)
-	if err != nil {
-		return err
-	}
-
 	opts := Options{}
 	if err := json.Unmarshal(rawOpts, &opts); err != nil {
 		return errors.Wrap(err, "unmarshal backup options")
 	}
-	rCfg := r.resolveCfgParams(mCfg, cfg, &opts)
 
 	b, err := phasesync.New(ctx, r.ccDB, phasesync.Options{
 		Prefix: phasePrefix(name),
@@ -386,6 +365,27 @@ func (r *PhysSvc) Run(
 		}
 	}()
 
+	cfg, err := r.configSvc.Get(ctx, "")
+	if err != nil {
+		return errors.Wrap(err, "get pbm config")
+	}
+
+	stg, err := factory.Create(&cfg.Storage)
+	if err != nil {
+		return errors.Wrap(err, "get storage")
+	}
+	lg.Info(
+		"backup storage created",
+		zap.String("type", cfg.Storage.Typ()),
+		zap.String("path", cfg.Storage.Path()),
+	)
+
+	mCfg, err := r.initMongodOpts(ctx)
+	if err != nil {
+		return err
+	}
+	rCfg := r.resolveCfgParams(mCfg, cfg, &opts)
+
 	bData, err := r.prepareBackup(ctx, stg, mCfg, rCfg, opts.BackupName)
 	if err != nil {
 		return err
@@ -439,6 +439,16 @@ func (r *PhysSvc) Run(
 	// The node at this stage was restored successfully, so we shouldn't
 	// clean up dbPath nor write error status for the node whatever happens
 	// next.
+
+	err = r.repo.SetNodeDone(ctx, name, agent.MongoInfo.SetName, agent.MongoInfo.Me)
+	if err != nil {
+		return errors.Wrap(err, "set node done status")
+	}
+	if agent.MongoInfo.IsPrimary {
+		if err = r.repo.SetRSDone(ctx, name, agent.MongoInfo.SetName); err != nil {
+			return errors.Wrap(err, "set rs done status")
+		}
+	}
 
 	_, err = b.AdvanceWithLog(ctx, lg, PhaseDone, isSharded, pTS)
 	if err != nil {
