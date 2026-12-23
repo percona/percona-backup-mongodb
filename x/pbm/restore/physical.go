@@ -98,9 +98,9 @@ var phases = []phasesync.Phase{
 }
 
 type Options struct {
-	BackupName       string            `bson:"backupName"`
-	RSMap            map[string]string `bson:"rsMap,omitempty"`
-	NumParallelFiles int               `bson:"numParallelFiles,omitempty"`
+	BackupName       string            `bson:"backupName" json:"backup_name"`
+	RSMap            map[string]string `bson:"rsMap,omitempty" json:"rs_map,omitempty"`
+	NumParallelFiles int               `bson:"numParallelFiles,omitempty" json:"num_parallel_files,omitempty"`
 }
 
 func (o *Options) validate() error {
@@ -130,29 +130,6 @@ type PhysSvc struct {
 	nodeConn *mongo.Client
 
 	agentID string
-
-	dbpath  string
-	tmpPort int // an ephemeral port to restart mongod on during the restore
-	tmpConf *os.File
-	rsConf  *topo.RSConfig    // original replset config
-	shards  map[string]string // original shards list on config server
-	cfgConn string            // shardIdentity configsvrConnectionString
-	secOpts *topo.MongodOptsSec
-
-	nodeInfo  *topo.NodeInfo
-	stg       storage.Storage
-	bcp       *backup.BackupMeta
-	files     []files
-	bcpSizeRS int64 // total uncompressed size of the backup for RS (including all increments)
-	restoreTS bson.Timestamp
-
-	confOpts *config.RestoreConf
-
-	mongod string // location of mongod used for internal restarts
-
-	rsMap            map[string]string
-	bufSize          int
-	numParallelFiles int
 }
 
 func NewPhysSvc(
@@ -180,6 +157,41 @@ func NewPhysSvc(
 		agentID:   agentID,
 	}
 }
+
+// mongoCfg contains tmp state for mongod and cluster config during the restore.
+type mongoCfg struct {
+	dbpath  string
+	tmpPort int // an ephemeral port to restart mongod on during the restore
+	tmpConf *os.File
+	rsConf  *topo.RSConfig    // original replset config
+	shards  map[string]string // original shards list on config server
+	cfgConn string            // shardIdentity configsvrConnectionString
+	secOpts *topo.MongodOptsSec
+
+	nodeInfo *topo.NodeInfo
+}
+
+// bcpData tmp state for backup being restored.
+type bcpData struct {
+	bcp       *backup.BackupMeta
+	files     []files
+	bcpSizeRS int64 // total uncompressed size of the backup for RS (including all increments)
+	restoreTS bson.Timestamp
+}
+
+// restoreCfg is the settings of a single restore, resolved from the PBM config
+// and the restore options.
+type restoreCfg struct {
+	confOpts *config.RestoreConf
+
+	mongod string // location of mongod used for internal restarts
+
+	rsMap            map[string]string
+	bufSize          int
+	numParallelFiles int
+}
+
+
 
 func (r *PhysSvc) Start(ctx context.Context, opts Options) (*task.Task, error) {
 	if err := opts.validate(); err != nil {
@@ -239,7 +251,7 @@ func (r *PhysSvc) Run(
 		return errors.Wrap(err, "get pbm config")
 	}
 
-	r.stg, err = factory.Create(&cfg.Storage)
+	stg, err := factory.Create(&cfg.Storage)
 	if err != nil {
 		return errors.Wrap(err, "get storage")
 	}
@@ -249,16 +261,16 @@ func (r *PhysSvc) Run(
 		zap.String("path", cfg.Storage.Path()),
 	)
 
+	mCfg, err := r.initMongodOpts(ctx)
+	if err != nil {
+		return err
+	}
+
 	opts := Options{}
 	if err := json.Unmarshal(rawOpts, &opts); err != nil {
 		return errors.Wrap(err, "unmarshal backup options")
 	}
-	r.resolveCfgParams(cfg, &opts)
-
-	err = r.initMongodOpts(ctx)
-	if err != nil {
-		return err
-	}
+	rCfg := r.resolveCfgParams(mCfg, cfg, &opts)
 
 	b, err := phasesync.New(ctx, r.ccDB, phasesync.Options{
 		Prefix: phasePrefix(name),
@@ -364,11 +376,11 @@ func (r *PhysSvc) Run(
 		}
 	}()
 
-	err = r.prepareBackup(ctx, name)
+	bData, err := r.prepareBackup(ctx, stg, mCfg, rCfg, opts.BackupName)
 	if err != nil {
 		return err
 	}
-	r.restoreTS = r.bcp.LastWriteTS
+	bData.restoreTS = bData.bcp.LastWriteTS
 
 	// todo: turn off pitr, slicer shold be stop during restore
 
@@ -382,14 +394,14 @@ func (r *PhysSvc) Run(
 		return err
 	}
 
-	lg.Debug("running physical restore", zap.Int("tmp-port", r.tmpPort))
+	lg.Debug("running physical restore", zap.Int("tmp-port", mCfg.tmpPort))
 
 	// todo: turn off status svc
 
 	// todo: implement simpler shutdown using --force flag
 	// On this stage, mongod is gonna be turned off.
 	lg.Info("stopping mongod and flushing old data")
-	err = r.flush(ctx)
+	err = r.flush(ctx, mCfg, rCfg)
 	if err != nil {
 		return err
 	}
@@ -405,13 +417,13 @@ func (r *PhysSvc) Run(
 	// own (which sets the no-return point).
 
 	lg.Info("copying backup data")
-	err = r.copyFiles() //todo: see about download stats
+	err = r.copyFiles(stg, mCfg, rCfg, bData) //todo: see about download stats
 	if err != nil {
 		return errors.Wrap(err, "copy files")
 	}
 
 	pitr := bson.Timestamp{}
-	if err = r.patchSysData(pitr, nil); err != nil {
+	if err = r.patchSysData(mCfg, rCfg, bData, pitr, nil); err != nil {
 		return err
 	}
 	lg.Info("restore on node succeed")
@@ -429,7 +441,7 @@ func (r *PhysSvc) Run(
 		if err = r.repo.SetFinishTime(ctx, name, finishTime.Unix()); err != nil {
 			return errors.Wrap(err, "set restore finish time")
 		}
-		if err = r.writeMeta(ctx, lg, name, r.stg); err != nil {
+		if err = r.writeMeta(ctx, lg, name, stg); err != nil {
 			return errors.Wrap(err, "write restore meta")
 		}
 	}
@@ -498,25 +510,26 @@ func (r *PhysSvc) writeMeta(
 	return nil
 }
 
-func (r *PhysSvc) initMongodOpts(ctx context.Context) error {
+func (r *PhysSvc) initMongodOpts(ctx context.Context) (*mongoCfg, error) {
+	mCfg := &mongoCfg{}
 	var err error
 
-	r.nodeInfo, err = topo.GetNodeInfoExt(ctx, r.nodeConn)
+	mCfg.nodeInfo, err = topo.GetNodeInfoExt(ctx, r.nodeConn)
 	if err != nil {
-		return errors.Wrap(err, "get node info")
+		return nil, errors.Wrap(err, "get node info")
 	}
 
 	opts, err := topo.GetMongodOpts(ctx, r.nodeConn, nil)
 	if err != nil {
-		return errors.Wrap(err, "get mongo options")
+		return nil, errors.Wrap(err, "get mongo options")
 	}
-	r.dbpath = opts.Storage.DBpath
-	if r.dbpath == "" {
-		switch r.nodeInfo.ReplsetRole() {
+	mCfg.dbpath = opts.Storage.DBpath
+	if mCfg.dbpath == "" {
+		switch mCfg.nodeInfo.ReplsetRole() {
 		case topo.RoleConfigSrv:
-			r.dbpath = defaultCSRSdbpath
+			mCfg.dbpath = defaultCSRSdbpath
 		default:
-			r.dbpath = defaultRSdbpath
+			mCfg.dbpath = defaultRSdbpath
 		}
 	}
 
@@ -524,64 +537,67 @@ func (r *PhysSvc) initMongodOpts(ctx context.Context) error {
 		opts.Net.Port = defaultPort
 	}
 
-	r.rsConf, err = topo.GetReplSetConfig(ctx, r.nodeConn)
+	mCfg.rsConf, err = topo.GetReplSetConfig(ctx, r.nodeConn)
 	if err != nil {
-		return errors.Wrap(err, "get replset config")
+		return nil, errors.Wrap(err, "get replset config")
 	}
 
-	var shards map[string]string
-	if r.nodeInfo.IsSharded() {
+	if mCfg.nodeInfo.IsSharded() {
 		ss, err := topo.ClusterMembers(ctx, r.leadConn.MongoClient())
 		if err != nil {
-			return errors.Wrap(err, "get shards")
+			return nil, errors.Wrap(err, "get shards")
 		}
 
-		shards = make(map[string]string)
+		mCfg.shards = make(map[string]string)
 		for _, s := range ss {
-			shards[s.ID] = s.Host
+			mCfg.shards[s.ID] = s.Host
 		}
 
-		if r.nodeInfo.ReplsetRole() != topo.RoleConfigSrv {
-			r.cfgConn, err = topo.ConfSvrConn(ctx, r.nodeConn)
+		if mCfg.nodeInfo.ReplsetRole() != topo.RoleConfigSrv {
+			mCfg.cfgConn, err = topo.ConfSvrConn(ctx, r.nodeConn)
 			if err != nil {
-				return errors.Wrap(err, "get configsvrConnectionString")
+				return nil, errors.Wrap(err, "get configsvrConnectionString")
 			}
 		}
 	}
 
-	if r.nodeInfo.SetName == "" {
-		return errors.New("undefined replica set")
+	if mCfg.nodeInfo.SetName == "" {
+		return nil, errors.New("undefined replica set")
 	}
 
-	r.tmpPort, err = peekTmpPort(opts.Net.Port)
+	mCfg.tmpPort, err = peekTmpPort(opts.Net.Port)
 	if err != nil {
-		return errors.Wrap(err, "peek tmp port")
+		return nil, errors.Wrap(err, "peek tmp port")
 	}
 
-	r.secOpts = opts.Security
+	mCfg.secOpts = opts.Security
 
 	// todo: missing those:
 	// rsMap:           rsMap,
 	// bufSize:         bufSize,
 
-	return nil
+	return mCfg, nil
 }
 
-func (r *PhysSvc) resolveCfgParams(cfg *config.Config, opts *Options) {
-	r.confOpts = cfg.Restore
+func (r *PhysSvc) resolveCfgParams(mCfg *mongoCfg, cfg *config.Config, opts *Options) *restoreCfg {
+	rCfg := &restoreCfg{}
+	rCfg.confOpts = cfg.Restore
 
-	r.mongod = "mongod" // run from $PATH by default
-	if r.confOpts.MongodLocation != "" {
-		r.mongod = r.confOpts.MongodLocation
+	rCfg.mongod = "mongod"    // run from $PATH by default
+	if rCfg.confOpts != nil { // restore section is optional
+		if rCfg.confOpts.MongodLocation != "" {
+			rCfg.mongod = rCfg.confOpts.MongodLocation
+		}
+		if m, ok := rCfg.confOpts.MongodLocationMap[mCfg.nodeInfo.Me]; ok {
+			rCfg.mongod = m
+		}
+		rCfg.numParallelFiles = rCfg.confOpts.NumParallelFiles
 	}
-	if m, ok := r.confOpts.MongodLocationMap[r.nodeInfo.Me]; ok {
-		r.mongod = m
-	}
-
-	r.numParallelFiles = cfg.Restore.NumParallelFiles
 	if opts.NumParallelFiles > 0 {
-		r.numParallelFiles = opts.NumParallelFiles
+		rCfg.numParallelFiles = opts.NumParallelFiles
 	}
+
+	return rCfg
 }
 
 type files struct {
@@ -622,25 +638,25 @@ func peekTmpPort(current int) (int, error) {
 }
 
 // doFullCleanup is node's cleanup strategy for deleting the whole dbpath.
-func (r *PhysSvc) doFullCleanup() error {
+func (r *PhysSvc) doFullCleanup(mCfg *mongoCfg) error {
 	r.lg.Warn("apply full cleanup strategy")
-	err := removeAll(r.dbpath, r.lg, getInternalLogFileSkipRule())
+	err := removeAll(mCfg.dbpath, r.lg, getInternalLogFileSkipRule())
 	if err != nil {
-		return errors.Wrapf(err, "flush dbpath %s", r.dbpath)
+		return errors.Wrapf(err, "flush dbpath %s", mCfg.dbpath)
 	}
 
 	// cleanup went file, bug full cleanup represents error in case of restore
 	return errors.New("full cleanup applyed")
 }
 
-func (r *PhysSvc) flush(ctx context.Context) error {
+func (r *PhysSvc) flush(ctx context.Context, mCfg *mongoCfg, rCfg *restoreCfg) error {
 	r.lg.Debug("shutting down server")
 	rsStat, err := topo.GetReplsetStatus(ctx, r.nodeConn)
 	if err != nil {
 		return errors.Wrap(err, "get replset status")
 	}
 
-	if r.nodeInfo.IsConfigSrv() {
+	if mCfg.nodeInfo.IsConfigSrv() {
 		// todo: add status wait
 		r.lg.Debug("waiting for shards to shutdown")
 		// _, err := r.waitFiles(defs.StatusDown, r.syncPathDataShards, false)
@@ -668,12 +684,12 @@ func (r *PhysSvc) flush(ctx context.Context) error {
 	}
 
 	r.lg.Debug("waiting for the node to shutdown")
-	err = waitMgoShutdown(r.dbpath, r.mongodShutdownTimeout())
+	err = waitMgoShutdown(mCfg.dbpath, r.mongodShutdownTimeout(rCfg))
 	if err != nil {
 		return errors.Wrap(err, "shutdown")
 	}
 
-	if r.nodeInfo.IsPrimary {
+	if mCfg.nodeInfo.IsPrimary {
 		//todo: set status
 		// err = storage.RetryableWrite(r.stg, r.syncPathRS+"."+string(defs.StatusDown), okStatus())
 		// if err != nil {
@@ -682,7 +698,7 @@ func (r *PhysSvc) flush(ctx context.Context) error {
 	}
 
 	// fallback strategy is disabled, just wipe-up everything in dbpath
-	err = removeAll(r.dbpath, r.lg)
+	err = removeAll(mCfg.dbpath, r.lg)
 	if err != nil {
 		return errors.Wrapf(err, "remove db path")
 	}
@@ -772,12 +788,12 @@ func isNonRecoverableShutdownErr(err error) bool {
 
 // mongodShutdownTimeout returns configured (restore.timeouts.mongodShutdown)
 // or default timeout to wait for mongod shutdown.
-func (r *PhysSvc) mongodShutdownTimeout() time.Duration {
-	if r.confOpts == nil {
+func (r *PhysSvc) mongodShutdownTimeout(rCfg *restoreCfg) time.Duration {
+	if rCfg.confOpts == nil {
 		return config.DefaultMongodShutdownTimeout
 	}
 
-	return r.confOpts.MongodShutdown()
+	return rCfg.confOpts.MongodShutdown()
 }
 
 // waitMgoShutdown waits until mongod releases mongod.lock file within dbpath dir.
@@ -908,17 +924,20 @@ func (r *PhysSvc) getTSFromSyncFile(path string) (bson.Timestamp, error) {
 // patchSysData performs system files/collections related patching data files.
 // It uses a few mongod restarts during that process.
 func (r *PhysSvc) patchSysData(
+	mCfg *mongoCfg,
+	rCfg *restoreCfg,
+	bData *bcpData,
 	pitr bson.Timestamp,
 	stats *phys.RestoreShardStat,
 ) error {
 	r.lg.Info("preparing data")
-	err := r.prepareData()
+	err := r.prepareData(mCfg, rCfg, bData)
 	if err != nil {
 		return errors.Wrap(err, "prepare data")
 	}
 
 	r.lg.Info("recovering oplog as standalone")
-	err = r.recoverStandaloneFromOplog()
+	err = r.recoverStandaloneFromOplog(mCfg, rCfg)
 	if err != nil {
 		return errors.Wrap(err, "recover oplog as standalone")
 	}
@@ -926,7 +945,7 @@ func (r *PhysSvc) patchSysData(
 	// apply pitr here
 
 	r.lg.Info("clean-up and reset replicaset config")
-	err = r.resetRS()
+	err = r.resetRS(mCfg, rCfg, bData)
 	if err != nil {
 		return errors.Wrap(err, "clean-up, rs_reset")
 	}
@@ -943,12 +962,12 @@ var rmFromDatadir = map[string]struct{}{
 }
 
 // removes obsolete files from the datadir
-func (r *PhysSvc) cleanupDatadir(bcpFiles []backup.File) error {
+func (r *PhysSvc) cleanupDatadir(mCfg *mongoCfg, bData *bcpData, bcpFiles []backup.File) error {
 	var rm func(f string) bool
 
 	needFiles := bcpFiles
-	if needFiles == nil && r.bcp != nil {
-		rs := getRS(r.bcp, r.nodeInfo.SetName)
+	if needFiles == nil && bData.bcp != nil {
+		rs := getRS(bData.bcp, mCfg.nodeInfo.SetName)
 		if rs != nil {
 			needFiles = rs.Files
 		}
@@ -970,7 +989,7 @@ func (r *PhysSvc) cleanupDatadir(bcpFiles []backup.File) error {
 		}
 	}
 
-	dbpath := path.Clean(r.dbpath) + "/"
+	dbpath := path.Clean(mCfg.dbpath) + "/"
 	return filepath.Walk(dbpath, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
 			return errors.Wrap(err, "walking the path")
@@ -1008,10 +1027,10 @@ type copyOp struct {
 	cmpr  compress.CompressionType
 }
 
-// planCopyFiles walks r.files in restore order (base -> target) and groups
+// planCopyFiles walks bData.files in restore order (base -> target) and groups
 // every copy operation by its destination file. The grouping is what makes
 // parallel copying safe, across jobs the destinations differ so they don't race.
-func (r *PhysSvc) planCopyFiles(setName string) []copyFileJob {
+func (r *PhysSvc) planCopyFiles(mCfg *mongoCfg, bData *bcpData, setName string) []copyFileJob {
 	var jobs []copyFileJob
 	idxByDst := make(map[string]int)
 
@@ -1027,8 +1046,8 @@ func (r *PhysSvc) planCopyFiles(setName string) []copyFileJob {
 		}
 	}
 
-	for i := len(r.files) - 1; i >= 0; i-- {
-		set := r.files[i]
+	for i := len(bData.files) - 1; i >= 0; i-- {
+		set := bData.files[i]
 		for _, f := range set.Data {
 			src := filepath.Join(set.BcpName, setName, f.Path(set.Cmpr))
 			// cut dbpath from destination if there is any (see PBM-1058)
@@ -1036,7 +1055,7 @@ func (r *PhysSvc) planCopyFiles(setName string) []copyFileJob {
 			if set.dbpath != "" {
 				fname = strings.TrimPrefix(fname, set.dbpath)
 			}
-			dst := filepath.Join(r.dbpath, fname)
+			dst := filepath.Join(mCfg.dbpath, fname)
 
 			// if this is a directory, only ensure it is created.
 			if set.BcpName == bcpDir {
@@ -1051,9 +1070,9 @@ func (r *PhysSvc) planCopyFiles(setName string) []copyFileJob {
 	return jobs
 }
 
-func (r *PhysSvc) copyFiles() error {
-	setName := MakeReverseRSMapFunc(r.rsMap)(r.nodeInfo.SetName)
-	jobs := r.planCopyFiles(setName)
+func (r *PhysSvc) copyFiles(stg storage.Storage, mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData) error {
+	setName := MakeReverseRSMapFunc(rCfg.rsMap)(mCfg.nodeInfo.SetName)
+	jobs := r.planCopyFiles(mCfg, bData, setName)
 
 	numWorkers := r.GetNumParallelFiles()
 	if numWorkers > 1 {
@@ -1064,8 +1083,8 @@ func (r *PhysSvc) copyFiles() error {
 	}
 
 	bufLen := 32 * 1024 // original/default bufSize
-	if r.bufSize != 0 {
-		bufLen = r.bufSize
+	if rCfg.bufSize != 0 {
+		bufLen = rCfg.bufSize
 	}
 	// each concurrent copy needs its own buffer
 	bufPool := make(chan []byte, numWorkers)
@@ -1104,7 +1123,7 @@ func (r *PhysSvc) copyFiles() error {
 				if err := egCtx.Err(); err != nil {
 					return err
 				}
-				if err := r.copyFile(op.src, job.dst, op.fMeta, op.cmpr, cpBuf); err != nil {
+				if err := r.copyFile(stg, rCfg, op.src, job.dst, op.fMeta, op.cmpr, cpBuf); err != nil {
 					return err
 				}
 			}
@@ -1119,13 +1138,20 @@ func (r *PhysSvc) copyFiles() error {
 }
 
 // copyFile copies file from the storage into local FS.
-func (r *PhysSvc) copyFile(src, dst string, fMeta backup.File, cType compress.CompressionType, cpbuf []byte) error {
+func (r *PhysSvc) copyFile(
+	stg storage.Storage,
+	rCfg *restoreCfg,
+	src, dst string,
+	fMeta backup.File,
+	cType compress.CompressionType,
+	cpbuf []byte,
+) error {
 	r.lg.Info(
 		"copying file",
 		zap.String("src", src),
 		zap.String("dst", dst),
 	)
-	sr, err := r.stg.SourceReader(src)
+	sr, err := stg.SourceReader(src)
 	if err != nil {
 		return errors.Wrapf(err, "create source reader for <%s>", src)
 	}
@@ -1150,7 +1176,7 @@ func (r *PhysSvc) copyFile(src, dst string, fMeta backup.File, cType compress.Co
 		}
 	}
 
-	if r.bufSize == 0 {
+	if rCfg.bufSize == 0 {
 		_, err = io.CopyBuffer(fw, data, cpbuf)
 	} else {
 		_, err = io.CopyBuffer(
@@ -1172,14 +1198,14 @@ func (r *PhysSvc) copyFile(src, dst string, fMeta backup.File, cType compress.Co
 	return nil
 }
 
-func (r *PhysSvc) getLasOpTime() (bson.Timestamp, error) {
-	err := r.startMongo("--dbpath", r.dbpath,
+func (r *PhysSvc) getLasOpTime(mCfg *mongoCfg, rCfg *restoreCfg) (bson.Timestamp, error) {
+	err := r.startMongo(mCfg, rCfg, "--dbpath", mCfg.dbpath,
 		"--setParameter", "disableLogicalSessionCacheRefresh=true")
 	if err != nil {
 		return bson.Timestamp{}, errors.Wrap(err, "start mongo")
 	}
 
-	c, err := tryConn(r.tmpPort, path.Join(r.dbpath, internalMongodLog))
+	c, err := tryConn(mCfg.tmpPort, path.Join(mCfg.dbpath, internalMongodLog))
 	if err != nil {
 		return bson.Timestamp{}, errors.Wrap(err, "connect to mongo")
 	}
@@ -1205,18 +1231,18 @@ func (r *PhysSvc) getLasOpTime() (bson.Timestamp, error) {
 		return ts, errors.Errorf("get the timestamp of record %v", rb)
 	}
 
-	err = r.shutdown(c)
+	err = r.shutdown(mCfg, rCfg, c)
 	return ts, err
 }
 
-func (r *PhysSvc) prepareData() error {
-	err := r.startMongo("--dbpath", r.dbpath,
+func (r *PhysSvc) prepareData(mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData) error {
+	err := r.startMongo(mCfg, rCfg, "--dbpath", mCfg.dbpath,
 		"--setParameter", "disableLogicalSessionCacheRefresh=true")
 	if err != nil {
 		return errors.Wrap(err, "start mongo")
 	}
 
-	c, err := tryConn(r.tmpPort, path.Join(r.dbpath, internalMongodLog))
+	c, err := tryConn(mCfg.tmpPort, path.Join(mCfg.dbpath, internalMongodLog))
 	if err != nil {
 		return errors.Wrap(err, "connect to mongo")
 	}
@@ -1248,32 +1274,32 @@ func (r *PhysSvc) prepareData() error {
 		return errors.Wrap(err, "insert to replset.minvalid")
 	}
 
-	r.lg.Debug("oplogTruncateAfterPoint", zap.Any("restoreTS", r.restoreTS))
+	r.lg.Debug("oplogTruncateAfterPoint", zap.Any("restoreTS", bData.restoreTS))
 	_, err = c.Database("local").
 		Collection("replset.oplogTruncateAfterPoint").
 		InsertOne(ctx,
 			bson.M{
 				"_id":                     "oplogTruncateAfterPoint",
-				"oplogTruncateAfterPoint": r.restoreTS,
+				"oplogTruncateAfterPoint": bData.restoreTS,
 			},
 		)
 	if err != nil {
 		return errors.Wrap(err, "set oplogTruncateAfterPoint")
 	}
 
-	return r.shutdown(c)
+	return r.shutdown(mCfg, rCfg, c)
 }
 
-func (r *PhysSvc) shutdown(c *mongo.Client) error {
-	timeout := r.mongodShutdownTimeout()
-	err := shutdownImpl(c, r.dbpath, false, r.tmpPort, timeout)
+func (r *PhysSvc) shutdown(mCfg *mongoCfg, rCfg *restoreCfg, c *mongo.Client) error {
+	timeout := r.mongodShutdownTimeout(rCfg)
+	err := shutdownImpl(c, mCfg.dbpath, false, mCfg.tmpPort, timeout)
 	if err != nil {
 		if strings.Contains(err.Error(), "ConflictingOperationInProgress") {
 			r.lg.Warn(
 				"try force shutdown",
 				zap.NamedError("reason", err),
 			)
-			err = shutdownImpl(c, r.dbpath, true, r.tmpPort, timeout)
+			err = shutdownImpl(c, mCfg.dbpath, true, mCfg.tmpPort, timeout)
 			return errors.Wrap(err, "force shutdown mongo")
 		}
 
@@ -1303,38 +1329,38 @@ func shutdownImpl(c *mongo.Client, dbpath string, force bool, port int, timeout 
 	return nil
 }
 
-func (r *PhysSvc) recoverStandaloneFromOplog() error {
-	err := r.startMongo("--dbpath", r.dbpath,
+func (r *PhysSvc) recoverStandaloneFromOplog(mCfg *mongoCfg, rCfg *restoreCfg) error {
+	err := r.startMongo(mCfg, rCfg, "--dbpath", mCfg.dbpath,
 		"--setParameter", "recoverFromOplogAsStandalone=true",
 		"--setParameter", "takeUnstableCheckpointOnShutdown=true")
 	if err != nil {
 		return errors.Wrap(err, "start mongo")
 	}
 
-	c, err := tryConn(r.tmpPort, path.Join(r.dbpath, internalMongodLog))
+	c, err := tryConn(mCfg.tmpPort, path.Join(mCfg.dbpath, internalMongodLog))
 	if err != nil {
 		return errors.Wrap(err, "connect to mongo")
 	}
 
-	return r.shutdown(c)
+	return r.shutdown(mCfg, rCfg, c)
 }
 
-func (r *PhysSvc) resetRS() error {
-	err := r.startMongo("--dbpath", r.dbpath,
+func (r *PhysSvc) resetRS(mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData) error {
+	err := r.startMongo(mCfg, rCfg, "--dbpath", mCfg.dbpath,
 		"--setParameter", "disableLogicalSessionCacheRefresh=true",
 		"--setParameter", "skipShardingConfigurationChecks=true")
 	if err != nil {
 		return errors.Wrap(err, "start mongo")
 	}
 
-	c, err := tryConn(r.tmpPort, path.Join(r.dbpath, internalMongodLog))
+	c, err := tryConn(mCfg.tmpPort, path.Join(mCfg.dbpath, internalMongodLog))
 	if err != nil {
 		return errors.Wrap(err, "connect to mongo")
 	}
 
 	ctx := context.TODO()
 
-	if r.nodeInfo.IsConfigSrv() {
+	if mCfg.nodeInfo.IsConfigSrv() {
 		_, err = c.Database("config").Collection("mongos").DeleteMany(ctx, bson.D{})
 		if err != nil {
 			return errors.Wrap(err, "drop config.mongos")
@@ -1358,12 +1384,12 @@ func (r *PhysSvc) resetRS() error {
 			return errors.Wrap(err, "decode: config.shards")
 		}
 
-		sMap := r.getShardMapping(r.bcp)
+		sMap := r.getShardMapping(mCfg, rCfg, bData.bcp)
 		mapS := MakeRSMapFunc(sMap)
 		ms := []mongo.WriteModel{&mongo.DeleteManyModel{Filter: bson.D{}}}
 		for _, doc := range docs {
 			doc.I = mapS(doc.I)
-			doc.H = r.shards[doc.I]
+			doc.H = mCfg.shards[doc.I]
 			ms = append(ms, &mongo.InsertOneModel{Document: doc})
 		}
 
@@ -1381,9 +1407,9 @@ func (r *PhysSvc) resetRS() error {
 		// }
 	} else {
 		var currS string
-		for s, uri := range r.shards {
+		for s, uri := range mCfg.shards {
 			rs, _, _ := strings.Cut(uri, "/")
-			if rs == r.nodeInfo.SetName {
+			if rs == mCfg.nodeInfo.SetName {
 				currS = s
 				break
 			}
@@ -1394,7 +1420,7 @@ func (r *PhysSvc) resetRS() error {
 			bson.D{{"_id", "shardIdentity"}},
 			bson.D{{"$set", bson.M{
 				"shardName":                 currS,
-				"configsvrConnectionString": r.cfgConn,
+				"configsvrConnectionString": mCfg.cfgConn,
 			}}},
 		)
 		if err != nil {
@@ -1433,21 +1459,21 @@ func (r *PhysSvc) resetRS() error {
 
 	_, err = c.Database("local").Collection("system.replset").InsertOne(ctx,
 		topo.RSConfig{
-			ID:       r.rsConf.ID,
-			CSRS:     r.nodeInfo.IsConfigSrv(),
+			ID:       mCfg.rsConf.ID,
+			CSRS:     mCfg.nodeInfo.IsConfigSrv(),
 			Version:  1,
-			Members:  r.rsConf.Members,
-			Settings: r.rsConf.Settings,
+			Members:  mCfg.rsConf.Members,
+			Settings: mCfg.rsConf.Settings,
 		},
 	)
 	if err != nil {
-		return errors.Wrapf(err, "update rs.member host to %s", r.nodeInfo.Me)
+		return errors.Wrapf(err, "update rs.member host to %s", mCfg.nodeInfo.Me)
 	}
 
-	return r.shutdown(c)
+	return r.shutdown(mCfg, rCfg, c)
 }
 
-func (r *PhysSvc) getShardMapping(bcp *backup.BackupMeta) map[string]string {
+func (r *PhysSvc) getShardMapping(mCfg *mongoCfg, rCfg *restoreCfg, bcp *backup.BackupMeta) map[string]string {
 	source := make(map[string]string)
 	if bcp != nil && bcp.ShardRemap != nil {
 		for i := range bcp.Replsets {
@@ -1458,9 +1484,9 @@ func (r *PhysSvc) getShardMapping(bcp *backup.BackupMeta) map[string]string {
 		}
 	}
 
-	mapRevRS := MakeReverseRSMapFunc(r.rsMap)
+	mapRevRS := MakeReverseRSMapFunc(rCfg.rsMap)
 	rv := make(map[string]string)
-	for targetS, uri := range r.shards {
+	for targetS, uri := range mCfg.shards {
 		targetRS, _, _ := strings.Cut(uri, "/")
 		sourceRS := mapRevRS(targetRS)
 		sourceS, ok := source[sourceRS]
@@ -1525,18 +1551,18 @@ func tryConn(port int, logpath string) (*mongo.Client, error) {
 	return nil, errors.Errorf("failed to  connect after %d tries: %v", tryConnCount, err)
 }
 
-func (r *PhysSvc) startMongo(opts ...string) error {
+func (r *PhysSvc) startMongo(mCfg *mongoCfg, rCfg *restoreCfg, opts ...string) error {
 	// PBM-1779: disable TTL Monitor during restore (all mongod restarts)
 	opts = append(opts, []string{"--setParameter", "ttlMonitorEnabled=false"}...)
 
-	if r.tmpConf != nil {
-		opts = append(opts, []string{"-f", r.tmpConf.Name()}...)
+	if mCfg.tmpConf != nil {
+		opts = append(opts, []string{"-f", mCfg.tmpConf.Name()}...)
 	}
 
-	opts = append(opts, []string{"--logpath", path.Join(r.dbpath, internalMongodLog)}...)
+	opts = append(opts, []string{"--logpath", path.Join(mCfg.dbpath, internalMongodLog)}...)
 
 	errBuf := &bytes.Buffer{}
-	cmd := exec.Command(r.mongod, opts...)
+	cmd := exec.Command(rCfg.mongod, opts...)
 
 	cmd.Stderr = errBuf
 	err := cmd.Start()
@@ -1549,7 +1575,7 @@ func (r *PhysSvc) startMongo(opts ...string) error {
 		err := cmd.Wait()
 		if err != nil {
 			slog.Printf("mongod process: %v, %s", err, errBuf)
-			mlog := path.Join(r.dbpath, internalMongodLog)
+			mlog := path.Join(mCfg.dbpath, internalMongodLog)
 			f, err := os.Open(mlog)
 			if err != nil {
 				slog.Printf("open mongod log %s: %v", mlog, err)
@@ -1567,14 +1593,14 @@ func (r *PhysSvc) startMongo(opts ...string) error {
 }
 
 // setTmpConf creates mongod tmp config file for patching data files.
-func (r *PhysSvc) setTmpConf(xopts *topo.MongodOpts) error {
+func (r *PhysSvc) setTmpConf(mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData, xopts *topo.MongodOpts) error {
 	opts := &topo.MongodOpts{}
 	opts.Storage = *topo.NewMongodOptsStorage()
 	if xopts != nil {
 		opts.Storage = xopts.Storage
-	} else if r.bcp != nil {
-		setName := MakeReverseRSMapFunc(r.rsMap)(r.nodeInfo.SetName)
-		for _, v := range r.bcp.Replsets {
+	} else if bData.bcp != nil {
+		setName := MakeReverseRSMapFunc(rCfg.rsMap)(mCfg.nodeInfo.SetName)
+		for _, v := range bData.bcp.Replsets {
 			if v.Name == setName {
 				if v.MongodOpts != nil {
 					opts.Storage = v.MongodOpts.Storage
@@ -1585,18 +1611,18 @@ func (r *PhysSvc) setTmpConf(xopts *topo.MongodOpts) error {
 	}
 
 	opts.Net.BindIP = "localhost"
-	opts.Net.Port = r.tmpPort
-	opts.Storage.DBpath = r.dbpath
-	opts.Security = r.secOpts
+	opts.Net.Port = mCfg.tmpPort
+	opts.Storage.DBpath = mCfg.dbpath
+	opts.Security = mCfg.secOpts
 
 	var err error
-	r.tmpConf, err = os.CreateTemp("", "pbmMongdTmpConf")
+	mCfg.tmpConf, err = os.CreateTemp("", "pbmMongdTmpConf")
 	if err != nil {
 		return errors.Wrap(err, "create tmp config")
 	}
-	defer r.tmpConf.Close()
+	defer mCfg.tmpConf.Close()
 
-	enc := yaml.NewEncoder(r.tmpConf)
+	enc := yaml.NewEncoder(mCfg.tmpConf)
 	err = enc.Encode(opts)
 	if err != nil {
 		return errors.Wrap(err, "encode options")
@@ -1605,7 +1631,7 @@ func (r *PhysSvc) setTmpConf(xopts *topo.MongodOpts) error {
 	if err != nil {
 		return errors.Wrap(err, "close encoder")
 	}
-	err = r.tmpConf.Sync()
+	err = mCfg.tmpConf.Sync()
 	if err != nil {
 		return errors.Wrap(err, "fsync")
 	}
@@ -1614,17 +1640,17 @@ func (r *PhysSvc) setTmpConf(xopts *topo.MongodOpts) error {
 }
 
 // rmTmpConf removes mongod tmp config file created with setTmpConf.
-func (r *PhysSvc) rmTmpConf() {
-	if r.tmpConf == nil {
+func (r *PhysSvc) rmTmpConf(mCfg *mongoCfg) {
+	if mCfg.tmpConf == nil {
 		return
 	}
 
 	r.lg.Debug("rm tmp conf")
-	err := os.Remove(r.tmpConf.Name())
+	err := os.Remove(mCfg.tmpConf.Name())
 	if err != nil {
 		r.lg.Error(
 			"remove tmp config",
-			zap.String("tmp-conf-name", r.tmpConf.Name()),
+			zap.String("tmp-conf-name", mCfg.tmpConf.Name()),
 			zap.Error(err),
 		)
 	}
@@ -1644,10 +1670,16 @@ func (r *PhysSvc) rmTmpConf() {
 //
 // Additionally total uncompressed backup size for RS is callculated
 // in this method.
-func (r *PhysSvc) setBcpFiles(ctx context.Context) error {
-	bcp := r.bcp
+func (r *PhysSvc) setBcpFiles(
+	ctx context.Context,
+	stg storage.Storage,
+	mCfg *mongoCfg,
+	rCfg *restoreCfg,
+	bData *bcpData,
+) error {
+	bcp := bData.bcp
 
-	setName := MakeReverseRSMapFunc(r.rsMap)(r.nodeInfo.SetName)
+	setName := MakeReverseRSMapFunc(rCfg.rsMap)(mCfg.nodeInfo.SetName)
 	rs := getRS(bcp, setName)
 	if rs == nil {
 		return errors.Errorf("no data in the backup for the replica set %s", setName)
@@ -1655,7 +1687,7 @@ func (r *PhysSvc) setBcpFiles(ctx context.Context) error {
 
 	if version.HasFilelistFile(bcp.PBMVersion) {
 		filelistPath := path.Join(bcp.Name, setName, backup.FilelistName)
-		rdr, err := r.stg.SourceReader(filelistPath)
+		rdr, err := stg.SourceReader(filelistPath)
 		if err != nil {
 			return errors.Wrapf(err, "open filelist %q", filelistPath)
 		}
@@ -1675,7 +1707,7 @@ func (r *PhysSvc) setBcpFiles(ctx context.Context) error {
 		targetFiles[f.Name] = false
 	}
 
-	r.bcpSizeRS = rs.SizeUncompressed
+	bData.bcpSizeRS = rs.SizeUncompressed
 
 	for {
 		data := files{
@@ -1704,12 +1736,12 @@ func (r *PhysSvc) setBcpFiles(ctx context.Context) error {
 			)
 		}
 
-		r.files = append(r.files, data)
+		bData.files = append(bData.files, data)
 
 		if bcp.SrcBackup == "" {
 			// if base backup doesn't have size, we cannot calculate total size
 			if rs.SizeUncompressed == 0 {
-				r.bcpSizeRS = 0 // zero is used as the flag
+				bData.bcpSizeRS = 0 // zero is used as the flag
 			}
 			break
 		}
@@ -1724,12 +1756,12 @@ func (r *PhysSvc) setBcpFiles(ctx context.Context) error {
 			return errors.Wrapf(err, "get source backup")
 		}
 		rs = getRS(bcp, setName)
-		r.bcpSizeRS += rs.SizeUncompressed
+		bData.bcpSizeRS += rs.SizeUncompressed
 
 		// todo: remove file list check, and extract this into method
 		if version.HasFilelistFile(bcp.PBMVersion) {
 			filelistPath := path.Join(bcp.Name, setName, backup.FilelistName)
-			rdr, err := r.stg.SourceReader(filelistPath)
+			rdr, err := stg.SourceReader(filelistPath)
 			if err != nil {
 				return errors.Wrapf(err, "open filelist %q", filelistPath)
 			}
@@ -1771,7 +1803,7 @@ func (r *PhysSvc) setBcpFiles(ctx context.Context) error {
 	}
 
 	if len(dirs) > 0 {
-		r.files = append(r.files, files{
+		bData.files = append(bData.files, files{
 			BcpName: bcpDir,
 			Data:    dirs,
 		})
@@ -1813,94 +1845,104 @@ func getRS(bcp *backup.BackupMeta, rs string) *backup.BackupReplset {
 	return nil
 }
 
-func (r *PhysSvc) prepareBackup(ctx context.Context, backupName string) error {
+func (r *PhysSvc) prepareBackup(
+	ctx context.Context,
+	stg storage.Storage,
+	mCfg *mongoCfg,
+	rCfg *restoreCfg,
+	backupName string,
+) (*bcpData, error) {
+	bData := &bcpData{}
 	var err error
-	r.bcp, err = r.bcpRepo.Get(ctx, backupName)
+	bData.bcp, err = r.bcpRepo.Get(ctx, backupName)
 	if err != nil {
-		return errors.Wrap(err, "get backup metadata")
+		return nil, errors.Wrap(err, "get backup metadata")
 	}
 
-	if r.bcp.Status != backup.StatusDone {
-		return errors.Errorf("backup wasn't successful: status: %s, error: %s", r.bcp.Status, r.bcp.Error)
+	if bData.bcp.Status != backup.StatusDone {
+		return nil, errors.Errorf("backup wasn't successful: status: %s, error: %s", bData.bcp.Status, bData.bcp.Error)
 	}
 
-	if !version.CompatibleWith(r.bcp.PBMVersion, version.BreakingChangesMap[r.bcp.Type]) {
-		return errors.Errorf("backup version (v%s) is not compatible with PBM v%s",
-			r.bcp.PBMVersion, version.Current().Version)
+	if !version.CompatibleWith(bData.bcp.PBMVersion, version.BreakingChangesMap[bData.bcp.Type]) {
+		return nil, errors.Errorf("backup version (v%s) is not compatible with PBM v%s",
+			bData.bcp.PBMVersion, version.Current().Version)
 	}
 
 	mgoV, err := version.GetMongoVersion(ctx, r.nodeConn)
-	if err != nil || len(mgoV.Version) < 1 {
-		return errors.Wrap(err, "define mongo version")
-	}
-
-	if semver.Compare(majmin(r.bcp.MongoVersion), majmin(mgoV.VersionString)) != 0 {
-		return errors.Errorf("backup's Mongo version (%s) is not compatible with Mongo %s",
-			r.bcp.MongoVersion, mgoV.VersionString)
-	}
-
-	mv, err := r.checkMongod(r.bcp.MongoVersion)
 	if err != nil {
-		return errors.Wrap(err, "check mongod binary")
+		return nil, errors.Wrap(err, "define mongo version")
+	}
+	if len(mgoV.Version) < 1 {
+		return nil, errors.New("define mongo version: empty version")
+	}
+
+	if semver.Compare(majmin(bData.bcp.MongoVersion), majmin(mgoV.VersionString)) != 0 {
+		return nil, errors.Errorf("backup's Mongo version (%s) is not compatible with Mongo %s",
+			bData.bcp.MongoVersion, mgoV.VersionString)
+	}
+
+	mv, err := r.checkMongod(rCfg, bData.bcp.MongoVersion)
+	if err != nil {
+		return nil, errors.Wrap(err, "check mongod binary")
 	}
 	r.lg.Debug("mongod binary: %s, version: %s",
-		zap.String("mongodVer", r.mongod),
+		zap.String("mongodVer", rCfg.mongod),
 		zap.String("mongodBackupVer", mv),
 	)
 
-	err = r.setBcpFiles(ctx)
+	err = r.setBcpFiles(ctx, stg, mCfg, rCfg, bData)
 	if err != nil {
-		return errors.Wrap(err, "get data for restore")
+		return nil, errors.Wrap(err, "get data for restore")
 	}
 
 	// todo: not necessary probably
 	s, err := topo.ClusterMembers(ctx, r.leadConn.MongoClient())
 	if err != nil {
-		return errors.Wrap(err, "get cluster members")
+		return nil, errors.Wrap(err, "get cluster members")
 	}
 
-	mapRevRS := MakeReverseRSMapFunc(r.rsMap)
+	mapRevRS := MakeReverseRSMapFunc(rCfg.rsMap)
 	fl := make(map[string]topo.Shard, len(s))
 	for _, rs := range s {
 		fl[mapRevRS(rs.RS)] = rs
 	}
 
 	var nors []string
-	for _, sh := range r.bcp.Replsets {
+	for _, sh := range bData.bcp.Replsets {
 		if _, ok := fl[sh.Name]; !ok {
 			nors = append(nors, sh.Name)
 		}
 	}
 
 	if len(nors) > 0 {
-		return errors.Errorf("extra/unknown replica set found in the backup: %s", strings.Join(nors, ","))
+		return nil, errors.Errorf("extra/unknown replica set found in the backup: %s", strings.Join(nors, ","))
 	}
 
-	setName := mapRevRS(r.nodeInfo.SetName)
+	setName := mapRevRS(mCfg.nodeInfo.SetName)
 
 	var ok bool
-	for _, v := range r.bcp.Replsets {
+	for _, v := range bData.bcp.Replsets {
 		if v.Name == setName {
 			ok = true
 			break
 		}
 	}
 	if !ok {
-		if r.nodeInfo.IsLeader() {
+		if mCfg.nodeInfo.IsLeader() {
 			// return ErrNoDataForConfigsvr
 		}
 		// return ErrNoDataForShard
 	}
 
-	return nil
+	return bData, nil
 }
 
 // ensure mongod for internal restarts is available and matches
 // the backup's version
 //
 //nolint:nonamedreturns
-func (r *PhysSvc) checkMongod(needVersion string) (version string, err error) {
-	cmd := exec.Command(r.mongod, "--version")
+func (r *PhysSvc) checkMongod(rCfg *restoreCfg, needVersion string) (version string, err error) {
+	cmd := exec.Command(rCfg.mongod, "--version")
 
 	stderr := &bytes.Buffer{}
 	stdout := &bytes.Buffer{}
