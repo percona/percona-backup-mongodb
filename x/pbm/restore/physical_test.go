@@ -10,11 +10,13 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 
 	"github.com/percona/percona-backup-mongodb/x/pbm/backup"
 	"github.com/percona/percona-backup-mongodb/x/pbm/compress"
+	"github.com/percona/percona-backup-mongodb/x/pbm/config"
 	fsconfig "github.com/percona/percona-backup-mongodb/x/pbm/config/fs"
 	"github.com/percona/percona-backup-mongodb/x/pbm/defs"
 	"github.com/percona/percona-backup-mongodb/x/pbm/errors"
@@ -358,6 +360,117 @@ func TestResolveBcpFiles(t *testing.T) {
 				}
 				if size != tc.wantSize {
 					t.Errorf("size = %d, want %d", size, tc.wantSize)
+				}
+			})
+		}
+	})
+}
+
+func TestResolveCfgParams(t *testing.T) {
+	const me = "rs1-node1:27017"
+	mCfg := &mongoCfg{nodeInfo: &topo.NodeInfo{Me: me}}
+
+	physSvc := &PhysSvc{}
+
+	t.Run("defaults", func(t *testing.T) {
+		want := &restoreCfg{
+			mongod:                "mongod",
+			mongodShutdownTimeout: config.DefaultMongodShutdownTimeout,
+			numParallelFiles:      1,
+		}
+		for _, tc := range []struct {
+			name string
+			cfg  *config.Config
+		}{
+			{
+				name: "no restore and filesystem sections",
+				cfg:  &config.Config{},
+			},
+			{
+				name: "empty restore and filesystem sections",
+				cfg: &config.Config{
+					Restore: &config.RestoreConf{},
+					Storage: config.StorageConf{Filesystem: &fsconfig.Config{}},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := physSvc.resolveCfgParams(mCfg, tc.cfg, &Options{})
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("resolveCfgParams = %+v, want %+v", got, want)
+				}
+			})
+		}
+	})
+
+	t.Run("config overrides defaults", func(t *testing.T) {
+		cfg := &config.Config{
+			Restore: &config.RestoreConf{
+				MongodLocation:    "/usr/bin/mongod",
+				MongodShutdownSec: 90,
+				NumParallelFiles:  3,
+			},
+			Storage: config.StorageConf{
+				Filesystem: &fsconfig.Config{RestoreBuffSize: 1024 * 1024},
+			},
+		}
+		got := physSvc.resolveCfgParams(mCfg, cfg, &Options{})
+		want := &restoreCfg{
+			mongod:                "/usr/bin/mongod",
+			mongodShutdownTimeout: 90 * time.Second,
+			bufSize:               1024 * 1024,
+			numParallelFiles:      3,
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("resolveCfgParams = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("options override config", func(t *testing.T) {
+		rsMap := map[string]string{"target": "source"}
+		cfg := &config.Config{Restore: &config.RestoreConf{NumParallelFiles: 3}}
+		got := physSvc.resolveCfgParams(mCfg, cfg, &Options{NumParallelFiles: 7, RSMap: rsMap})
+		if got.numParallelFiles != 7 {
+			t.Errorf("numParallelFiles = %d, want 7", got.numParallelFiles)
+		}
+		if !reflect.DeepEqual(got.rsMap, rsMap) {
+			t.Errorf("rsMap = %v, want %v", got.rsMap, rsMap)
+		}
+	})
+
+	t.Run("mongod location map", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			location string
+			locMap   map[string]string
+			want     string
+		}{
+			{
+				name:     "node entry overrides the common location",
+				location: "/usr/bin/mongod",
+				locMap:   map[string]string{me: "/node/mongod"},
+				want:     "/node/mongod",
+			},
+			{
+				name:   "node entry without the common location",
+				locMap: map[string]string{me: "/node/mongod"},
+				want:   "/node/mongod",
+			},
+			{
+				name:     "entry of another node is ignored",
+				location: "/usr/bin/mongod",
+				locMap:   map[string]string{"rs1-node2:27017": "/node/mongod"},
+				want:     "/usr/bin/mongod",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := &config.Config{Restore: &config.RestoreConf{
+					MongodLocation:    tc.location,
+					MongodLocationMap: tc.locMap,
+				}}
+				got := physSvc.resolveCfgParams(mCfg, cfg, &Options{})
+				if got.mongod != tc.want {
+					t.Errorf("mongod = %q, want %q", got.mongod, tc.want)
 				}
 			})
 		}

@@ -182,12 +182,11 @@ type bcpData struct {
 // restoreCfg is the settings of a single restore, resolved from the PBM config
 // and the restore options.
 type restoreCfg struct {
-	confOpts *config.RestoreConf
-
-	mongod string // location of mongod used for internal restarts
+	mongod                string        // location of mongod used for internal restarts
+	mongodShutdownTimeout time.Duration // how long to wait for mongod to shut down
 
 	rsMap            map[string]string
-	bufSize          int
+	bufSize          int // copy buffer size, 0 means the default one
 	numParallelFiles int
 }
 
@@ -600,29 +599,38 @@ func (r *PhysSvc) initMongodOpts(ctx context.Context) (*mongoCfg, error) {
 	}, nil
 }
 
+// resolveCfgParams resolves settings of a single restore: the restore option
+// overrides the config, and the config overrides the default value.
 func (r *PhysSvc) resolveCfgParams(mCfg *mongoCfg, cfg *config.Config, opts *Options) *restoreCfg {
-	rCfg := &restoreCfg{}
-	rCfg.confOpts = cfg.Restore
-
-	rCfg.mongod = "mongod"    // run from $PATH by default
-	if rCfg.confOpts != nil { // restore section is optional
-		if rCfg.confOpts.MongodLocation != "" {
-			rCfg.mongod = rCfg.confOpts.MongodLocation
+	mongod := "mongod" // run from $PATH by default
+	numParallelFiles := 1
+	if cfg.Restore != nil {
+		if cfg.Restore.MongodLocation != "" {
+			mongod = cfg.Restore.MongodLocation
 		}
-		if m, ok := rCfg.confOpts.MongodLocationMap[mCfg.nodeInfo.Me]; ok {
-			rCfg.mongod = m
+		if m, ok := cfg.Restore.MongodLocationMap[mCfg.nodeInfo.Me]; ok {
+			mongod = m
 		}
-		rCfg.numParallelFiles = rCfg.confOpts.NumParallelFiles
+		if cfg.Restore.NumParallelFiles > 0 {
+			numParallelFiles = cfg.Restore.NumParallelFiles
+		}
 	}
 	if opts.NumParallelFiles > 0 {
-		rCfg.numParallelFiles = opts.NumParallelFiles
+		numParallelFiles = opts.NumParallelFiles
 	}
 
-	// todo: missing those:
-	// rsMap:           rsMap,
-	// bufSize:         bufSize,
+	var bufSize int
+	if cfg.Storage.Filesystem != nil {
+		bufSize = cfg.Storage.Filesystem.GetRestoreBuffSize()
+	}
 
-	return rCfg
+	return &restoreCfg{
+		mongod:                mongod,
+		mongodShutdownTimeout: cfg.Restore.MongodShutdown(),
+		rsMap:                 opts.RSMap,
+		bufSize:               bufSize,
+		numParallelFiles:      numParallelFiles,
+	}
 }
 
 type files struct {
@@ -709,7 +717,7 @@ func (r *PhysSvc) flush(ctx context.Context, mCfg *mongoCfg, rCfg *restoreCfg) e
 	}
 
 	r.lg.Debug("waiting for the node to shutdown")
-	err = waitMgoShutdown(mCfg.dbpath, r.mongodShutdownTimeout(rCfg))
+	err = waitMgoShutdown(mCfg.dbpath, rCfg.mongodShutdownTimeout)
 	if err != nil {
 		return errors.Wrap(err, "shutdown")
 	}
@@ -809,16 +817,6 @@ func isNonRecoverableShutdownErr(err error) bool {
 		}
 	}
 	return false
-}
-
-// mongodShutdownTimeout returns configured (restore.timeouts.mongodShutdown)
-// or default timeout to wait for mongod shutdown.
-func (r *PhysSvc) mongodShutdownTimeout(rCfg *restoreCfg) time.Duration {
-	if rCfg.confOpts == nil {
-		return config.DefaultMongodShutdownTimeout
-	}
-
-	return rCfg.confOpts.MongodShutdown()
 }
 
 // waitMgoShutdown waits until mongod releases mongod.lock file within dbpath dir.
@@ -1099,7 +1097,7 @@ func (r *PhysSvc) copyFiles(stg storage.Storage, mCfg *mongoCfg, rCfg *restoreCf
 	setName := MakeReverseRSMapFunc(rCfg.rsMap)(mCfg.nodeInfo.SetName)
 	jobs := r.planCopyFiles(mCfg, bData, setName)
 
-	numWorkers := r.GetNumParallelFiles()
+	numWorkers := rCfg.numParallelFiles
 	if numWorkers > 1 {
 		r.lg.Info(
 			"downloading data",
@@ -1316,7 +1314,7 @@ func (r *PhysSvc) prepareData(mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData) 
 }
 
 func (r *PhysSvc) shutdown(mCfg *mongoCfg, rCfg *restoreCfg, c *mongo.Client) error {
-	timeout := r.mongodShutdownTimeout(rCfg)
+	timeout := rCfg.mongodShutdownTimeout
 	err := shutdownImpl(c, mCfg.dbpath, false, mCfg.tmpPort, timeout)
 	if err != nil {
 		if strings.Contains(err.Error(), "ConflictingOperationInProgress") {
@@ -1900,6 +1898,7 @@ func (r *PhysSvc) prepareBackup(
 		return nil, err
 	}
 
+	// todo: use status svc
 	mgoV, err := version.GetMongoVersion(ctx, r.nodeConn)
 	if err != nil {
 		return nil, errors.Wrap(err, "define mongo version")
@@ -2004,77 +2003,6 @@ func (r *PhysSvc) checkMongod(rCfg *restoreCfg, needVersion string) (version str
 	return v, nil
 }
 
-// MarkFailed sets the restore and rs state as failed with the given message
-func (r *PhysSvc) MarkFailed(e error) {
-	// r.log.Error("mark error during restore: %v", e)
-	//
-	// err := storage.RetryableWrite(r.stg,
-	// 	r.syncPathNode+"."+string(defs.StatusError), errStatus(e))
-	// if err != nil {
-	// 	r.log.Error("write error state `%v` to storage: %v", e, err)
-	// }
-	//
-	// // At some point, every node will try to set an rs and cluster state
-	// // (in `toState` method).
-	// // Here we are not aware of partlyDone etc so leave it to the `toState`.
-	// if r.checkForRSLevelErr() {
-	// 	r.log.Debug("set error on rs level")
-	// 	serr := storage.RetryableWrite(r.stg,
-	// 		r.syncPathRS+"."+string(defs.StatusError), errStatus(e))
-	// 	if serr != nil {
-	// 		r.log.Error("MarkFailed: write replset error state `%v`: %v", e, serr)
-	// 	}
-	// }
-	// if r.nodeInfo.IsLeader() && r.checkForClusterLevelErr() {
-	// 	r.log.Debug("set error on cluster level")
-	// 	serr := storage.RetryableWrite(r.stg,
-	// 		r.syncPathCluster+"."+string(defs.StatusError), errStatus(e))
-	// 	if serr != nil {
-	// 		r.log.Error("MarkFailed: write cluster error state `%v`: %v", e, serr)
-	// 	}
-	// }
-}
-
-func (r *PhysSvc) MarkAsFallback() error {
-	// 	r.log.Debug("set fallback error on cluster level")
-	// 	err := storage.RetryableWrite(r.stg,
-	// 		r.syncPathCluster+"."+string(defs.StatusError), errStatus(errors.New("fallback is applied")))
-	// 	if err != nil {
-	// 		r.log.Error("write cluster error state for fallback: %v", err)
-	// 		// lets try to create restore meta
-	// 	}
-	//
-	// 	mf := filepath.Join(defs.PhysRestoresDir, r.name) + ".json"
-	// 	_, err = r.stg.FileStat(mf)
-	// 	if err != nil {
-	// 		return errors.Errorf("file stat %s: %v", mf, err)
-	// 	}
-	//
-	// 	var meta *RestoreMeta
-	// 	src, err := r.stg.SourceReader(mf)
-	// 	if err != nil {
-	// 		return errors.Errorf("get file %s: %v", mf, err)
-	// 	}
-	// 	err = json.NewDecoder(src).Decode(&meta)
-	// 	if err != nil {
-	// 		return errors.Wrap(err, "decode meta")
-	// 	}
-	//
-	// 	meta.Status = defs.StatusError
-	// 	meta.Error = "fallback strategy is applied"
-	//
-	// 	buf, err := json.MarshalIndent(meta, "", "\t")
-	// 	if err != nil {
-	// 		return errors.Wrapf(err, "encode restore meta")
-	// 	}
-	// 	err = storage.RetryableWrite(r.stg, mf, buf)
-	// 	if err != nil {
-	// 		return errors.Wrap(err, "write restore meta")
-	// 	}
-	//
-	return nil
-}
-
 func GetMongodConfig(mongodCfg string) (*topo.MongodOpts, error) {
 	mOpts := &topo.MongodOpts{}
 	buf, err := os.ReadFile(mongodCfg)
@@ -2086,21 +2014,6 @@ func GetMongodConfig(mongodCfg string) (*topo.MongodOpts, error) {
 		return nil, errors.Wrap(err, "unable to unmarshal mongod config file")
 	}
 	return mOpts, nil
-}
-
-// todo: implement this
-// GetNumParallelFiles is the number of files to copy concurrently during
-// physical restore. Defaults to 1 (sequential) when unset in the config.
-func (r *PhysSvc) GetNumParallelFiles() int {
-	// if r.bcpStg.Type() != storage.Filesystem {
-	// 	// there's no parallelism for cloud storage on this level
-	// 	return 1
-	// }
-	// if r.numParallelFiles > 0 {
-	// 	return r.numParallelFiles
-	// }
-	// return r.confOpts.GetNumParallelFiles()
-	return 1
 }
 
 // todo: convert to method
