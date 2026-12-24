@@ -437,7 +437,7 @@ func TestResolveCfgParams(t *testing.T) {
 	})
 
 	t.Run("options override config", func(t *testing.T) {
-		rsMap := map[string]string{"target": "source"}
+		rsMap := map[string]string{"source": "target"}
 		cfg := &config.Config{Restore: &config.RestoreConf{NumParallelFiles: 3}}
 		got := physSvc.resolveCfgParams(mCfg, cfg, &Options{NumParallelFiles: 7, RSMap: rsMap})
 		if got.numParallelFiles != 7 {
