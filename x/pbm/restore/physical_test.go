@@ -2,22 +2,30 @@ package restore
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/wait"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.uber.org/zap"
 
 	"github.com/percona/percona-backup-mongodb/x/pbm/backup"
 	"github.com/percona/percona-backup-mongodb/x/pbm/compress"
 	"github.com/percona/percona-backup-mongodb/x/pbm/config"
 	fsconfig "github.com/percona/percona-backup-mongodb/x/pbm/config/fs"
+	"github.com/percona/percona-backup-mongodb/x/pbm/connect"
 	"github.com/percona/percona-backup-mongodb/x/pbm/defs"
 	"github.com/percona/percona-backup-mongodb/x/pbm/errors"
 	"github.com/percona/percona-backup-mongodb/x/pbm/storage"
@@ -25,6 +33,8 @@ import (
 	"github.com/percona/percona-backup-mongodb/x/pbm/topo"
 	"github.com/percona/percona-backup-mongodb/x/pbm/version"
 )
+
+const mongoImage = "percona/percona-server-mongodb:8.0"
 
 func TestCheckBackup(t *testing.T) {
 	current := version.Current().Version
@@ -477,6 +487,117 @@ func TestResolveCfgParams(t *testing.T) {
 	})
 }
 
+func TestNodeShutdown(t *testing.T) {
+	// less than 15 seconds, which mongod waits by default before it shuts down
+	const shutdownTimeout = 10 * time.Second
+
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{name: "primary without secondaries", size: 1},
+		{name: "all replica set members at the same time", size: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rs := startMongoRS(t, tc.size, true)
+
+			ctx, cancel := context.WithTimeout(t.Context(), shutdownTimeout)
+			defer cancel()
+
+			var wg sync.WaitGroup
+			for i, node := range rs.nodes {
+				wg.Go(func() {
+					if err := nodeShutdown(ctx, node); err != nil {
+						t.Errorf("nodeShutdown for node %d: %v", i, err)
+						return
+					}
+					if err := rs.waitDown(ctx, i); err != nil {
+						t.Errorf("node %d is still running: %v", i, err)
+					}
+				})
+			}
+			wg.Wait()
+		})
+	}
+
+	// without auth, mongod accepts shutdown only from localhost,
+	// and the test is a remote client for mongod in the container
+	t.Run("remote connection without auth", func(t *testing.T) {
+		t.Parallel()
+		node := startMongoRS(t, 1, false).nodes[0]
+
+		err := nodeShutdown(t.Context(), node)
+		if err == nil {
+			t.Fatal("nodeShutdown: want error")
+		}
+		if !isNonRecoverableShutdownErr(err) {
+			t.Errorf("error = %q, want non-recoverable one", err)
+		}
+		if err := node.Ping(t.Context(), nil); err != nil {
+			t.Errorf("ping after rejected shutdown: %v", err)
+		}
+	})
+}
+
+func TestWaitMgoShutdown(t *testing.T) {
+	// mongod keeps its pid in the lock file, and empties the file on shutdown
+	pid := []byte("12345\n")
+
+	t.Run("mongod is down", func(t *testing.T) {
+		t.Parallel()
+		dbpath := t.TempDir()
+		writeLockFile(t, dbpath, nil)
+
+		if err := waitMgoShutdown(dbpath, 10*time.Second); err != nil {
+			t.Errorf("waitMgoShutdown: %v", err)
+		}
+	})
+
+	t.Run("mongod shuts down while waiting", func(t *testing.T) {
+		t.Parallel()
+		dbpath := t.TempDir()
+		writeLockFile(t, dbpath, pid)
+
+		done := make(chan error, 1)
+		go func() { done <- waitMgoShutdown(dbpath, 10*time.Second) }()
+
+		select {
+		case err := <-done:
+			t.Fatalf("waitMgoShutdown returned while mongod is running: %v", err)
+		case <-time.After(1500 * time.Millisecond): // lock file is checked every second
+		}
+
+		writeLockFile(t, dbpath, nil)
+		if err := <-done; err != nil {
+			t.Errorf("waitMgoShutdown: %v", err)
+		}
+	})
+
+	t.Run("mongod is still running after timeout", func(t *testing.T) {
+		t.Parallel()
+		dbpath := t.TempDir()
+		writeLockFile(t, dbpath, pid)
+
+		err := waitMgoShutdown(dbpath, 1500*time.Millisecond)
+		if err == nil {
+			t.Fatal("waitMgoShutdown: want error")
+		}
+		if wantErr := "timeout (1.5s)"; !strings.Contains(err.Error(), wantErr) {
+			t.Errorf("error = %q, want it to contain %q", err, wantErr)
+		}
+	})
+
+	t.Run("lock file doesn't exist", func(t *testing.T) {
+		t.Parallel()
+
+		err := waitMgoShutdown(t.TempDir(), 10*time.Second)
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("error = %v, want %v", err, os.ErrNotExist)
+		}
+	})
+}
+
 // bcpEnv is a service with an empty backup repo and an empty backup storage.
 type bcpEnv struct {
 	svc *PhysSvc
@@ -560,4 +681,109 @@ func (e *bcpEnv) loadBackups(t *testing.T, dir string, names ...string) {
 // unchanged is a file with no data in an incremental backup.
 func unchanged(name string) backup.File {
 	return backup.File{Name: name, Off: -1, Len: -1}
+}
+
+// mongoRS is a replica set with all members running in a single container.
+type mongoRS struct {
+	ctr   testcontainers.Container
+	nodes []*mongo.Client // direct connection for each member
+}
+
+// startMongoRS starts replica set with the given number of members.
+// Members are advertised under localhost, so they reach each other within
+// the container, while the test connects directly to the mapped ports.
+func startMongoRS(t *testing.T, size int, auth bool) *mongoRS {
+	t.Helper()
+
+	const (
+		firstPort = 27017
+		script    = `
+set -e
+if [ "$AUTH" = true ]; then
+	head -c 256 /dev/urandom | base64 -w0 > /tmp/key
+	chmod 400 /tmp/key
+	opts="--keyFile /tmp/key"
+fi
+for ((i = 0; i < SIZE; i++)); do
+	mkdir /tmp/db$i
+	mongod --replSet rs0 --port $((FIRST_PORT + i)) --dbpath /tmp/db$i --bind_ip_all \
+		--fork --logpath /tmp/db$i.log $opts
+done
+mongosh --quiet --port $FIRST_PORT --eval '
+	const size = Number(process.env.SIZE), port = Number(process.env.FIRST_PORT);
+	// Only the first member can become primary. Without an electable secondary,
+	// mongod refuses to shut down the primary unless it is forced.
+	const members = [...Array(size).keys()].map(i => (
+		{_id: i, host: "127.0.0.1:" + (port + i), priority: i == 0 ? 1 : 0}));
+	rs.initiate({_id: "rs0", members, settings: {electionTimeoutMillis: 2000}});
+	while (!db.hello().isWritablePrimary) sleep(100);
+	db.getSiblingDB("admin").createUser({user: "pbm", pwd: "pbm", roles: ["root"]}, {w: size});
+'
+echo "replica set is ready"
+exec sleep infinity`
+	)
+
+	ports := make([]string, size)
+	for i := range ports {
+		ports[i] = fmt.Sprintf("%d/tcp", firstPort+i)
+	}
+
+	ctx := t.Context()
+	ctr, err := testcontainers.Run(ctx, mongoImage,
+		testcontainers.WithEntrypoint("bash", "-c", script),
+		testcontainers.WithEnv(map[string]string{
+			"SIZE":       strconv.Itoa(size),
+			"FIRST_PORT": strconv.Itoa(firstPort),
+			"AUTH":       strconv.FormatBool(auth),
+		}),
+		testcontainers.WithExposedPorts(ports...),
+		testcontainers.WithWaitStrategyAndDeadline(2*time.Minute, wait.ForLog("replica set is ready")),
+	)
+	testcontainers.CleanupContainer(t, ctr, testcontainers.StopTimeout(0))
+	if err != nil {
+		t.Fatalf("start mongodb replica set: %v", err)
+	}
+
+	rs := &mongoRS{ctr: ctr}
+	for _, port := range ports {
+		endpoint, err := ctr.PortEndpoint(ctx, port, "")
+		if err != nil {
+			t.Fatalf("get endpoint for port %s: %v", port, err)
+		}
+		uri := "mongodb://" + endpoint
+		if auth {
+			uri = "mongodb://pbm:pbm@" + endpoint
+		}
+		node, err := connect.MongoConnect(ctx, uri, connect.Direct(true), connect.NoRS())
+		if err != nil {
+			t.Fatalf("connect to %s: %v", endpoint, err)
+		}
+		t.Cleanup(func() { _ = node.Disconnect(context.Background()) })
+		rs.nodes = append(rs.nodes, node)
+	}
+
+	return rs
+}
+
+// waitDown waits until mongod of the i-th member releases its lock file.
+func (rs *mongoRS) waitDown(ctx context.Context, i int) error {
+	for {
+		code, _, err := rs.ctr.Exec(ctx, []string{"test", "-s", fmt.Sprintf("/tmp/db%d/mongod.lock", i)})
+		if err != nil {
+			return errors.Wrap(err, "check lock file")
+		}
+		if code != 0 {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// writeLockFile replaces content of the mongod lock file within dbpath.
+func writeLockFile(t *testing.T, dbpath string, content []byte) {
+	t.Helper()
+
+	if err := os.WriteFile(filepath.Join(dbpath, mongofslock), content, 0o600); err != nil {
+		t.Fatalf("write lock file: %v", err)
+	}
 }

@@ -45,7 +45,9 @@ import (
 )
 
 var (
-	ErrInvalidOptions = errors.New("invalid restore options")
+	ErrInvalidOptions     = errors.New("invalid restore options")
+	ErrNoDataForShard     = errors.New("no data for shard")
+	ErrNoDataForConfigsvr = errors.New("no data for the config server")
 )
 
 // todo: put this into phasesync
@@ -406,7 +408,6 @@ func (r *PhysSvc) Run(
 
 	// todo: turn off status svc
 
-	// todo: implement simpler shutdown using --force flag
 	// On this stage, mongod is gonna be turned off.
 	lg.Info("stopping mongod and flushing old data")
 	err = r.flush(ctx, mCfg, rCfg)
@@ -423,7 +424,6 @@ func (r *PhysSvc) Run(
 	//
 	// Should not be set before `r.flush()` as `flush` cleans the dbPath on its
 	// own (which sets the no-return point).
-
 	lg.Info("copying backup data")
 	err = r.copyFiles(stg, mCfg, rCfg, bData) //todo: see about download stats
 	if err != nil {
@@ -682,52 +682,19 @@ func (r *PhysSvc) doFullCleanup(mCfg *mongoCfg) error {
 	return errors.New("full cleanup applyed")
 }
 
+// flush shuts down mongod and removes all data from dbpath.
+// All nodes in the cluster do it in parallel, without waiting for each other.
 func (r *PhysSvc) flush(ctx context.Context, mCfg *mongoCfg, rCfg *restoreCfg) error {
 	r.lg.Debug("shutting down server")
-	rsStat, err := topo.GetReplsetStatus(ctx, r.nodeConn)
-	if err != nil {
-		return errors.Wrap(err, "get replset status")
-	}
-
-	if mCfg.nodeInfo.IsConfigSrv() {
-		// todo: add status wait
-		r.lg.Debug("waiting for shards to shutdown")
-		// _, err := r.waitFiles(defs.StatusDown, r.syncPathDataShards, false)
-		// if err != nil {
-		// 	return errors.Wrap(err, "wait for datashards to shutdown")
-		// }
-	}
-
-	for {
-		inf, err := topo.GetNodeInfoExt(ctx, r.nodeConn)
-		if err != nil {
-			return errors.Wrap(err, "get node info")
-		}
-		// single-node replica set won't stepdown do secondary
-		// so we have to shut it down despite of role
-		if !inf.IsPrimary || len(rsStat.Members) == 1 {
-			err = nodeShutdown(ctx, r.nodeConn)
-			if err != nil && isNonRecoverableShutdownErr(err) {
-				return errors.Wrap(err, "shutdown server")
-			}
-			break
-		}
-		r.lg.Debug("waiting to become secondary before shutting it down")
-		time.Sleep(time.Second * 1)
+	err := nodeShutdown(ctx, r.nodeConn)
+	if err != nil && isNonRecoverableShutdownErr(err) {
+		return errors.Wrap(err, "shutdown server")
 	}
 
 	r.lg.Debug("waiting for the node to shutdown")
 	err = waitMgoShutdown(mCfg.dbpath, rCfg.mongodShutdownTimeout)
 	if err != nil {
 		return errors.Wrap(err, "shutdown")
-	}
-
-	if mCfg.nodeInfo.IsPrimary {
-		//todo: set status
-		// err = storage.RetryableWrite(r.stg, r.syncPathRS+"."+string(defs.StatusDown), okStatus())
-		// if err != nil {
-		// 	return errors.Wrap(err, "write replset StatusDown")
-		// }
 	}
 
 	// fallback strategy is disabled, just wipe-up everything in dbpath
@@ -791,8 +758,15 @@ func (r *PhysSvc) checkShutdownFails(ctx context.Context) error {
 	return errors.New("shutdown not possible: non-localhost connection with auth disabled")
 }
 
+// nodeShutdown forces mongod to shut down whatever its role is. Zero timeoutSecs
+// means that primary doesn't wait for a secondary to catch up.
 func nodeShutdown(ctx context.Context, m *mongo.Client) error {
-	err := m.Database("admin").RunCommand(ctx, bson.D{{"shutdown", 1}}).Err()
+	err := m.Database("admin").RunCommand(ctx, bson.D{
+		{"shutdown", 1},
+		{"force", true},
+		{"timeoutSecs", 0},
+		{"comment", "pbm restore"},
+	}).Err()
 	if err == nil || strings.Contains(err.Error(), "connection closed unexpectedly by the other side") {
 		return nil
 	}
@@ -1932,6 +1906,7 @@ func (r *PhysSvc) prepareBackup(
 		return nil, errors.Wrap(err, "get cluster members")
 	}
 
+	// todo: write this validation simpler
 	mapRevRS := MakeReverseRSMapFunc(rCfg.rsMap)
 	fl := make(map[string]topo.Shard, len(s))
 	for _, rs := range s {
@@ -1944,7 +1919,6 @@ func (r *PhysSvc) prepareBackup(
 			nors = append(nors, sh.Name)
 		}
 	}
-
 	if len(nors) > 0 {
 		return nil, errors.Errorf("extra/unknown replica set found in the backup: %s", strings.Join(nors, ","))
 	}
@@ -1960,9 +1934,9 @@ func (r *PhysSvc) prepareBackup(
 	}
 	if !ok {
 		if mCfg.nodeInfo.IsLeader() {
-			// return ErrNoDataForConfigsvr
+			return nil, ErrNoDataForConfigsvr
 		}
-		// return ErrNoDataForShard
+		return nil, ErrNoDataForShard
 	}
 
 	return &bcpData{
