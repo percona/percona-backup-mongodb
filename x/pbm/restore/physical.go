@@ -1817,6 +1817,9 @@ func (r *PhysSvc) resolveBcpFiles(
 			return nil, 0, errors.Wrapf(err, "get source backup")
 		}
 		rs = getRS(bcp, setName)
+		if rs == nil {
+			return nil, 0, errors.Errorf("no data in the source backup %s for the replica set %s", bcp.Name, setName)
+		}
 		bcpSizeRS += rs.SizeUncompressed
 
 		// todo: remove file list check, and extract this into method

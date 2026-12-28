@@ -271,6 +271,18 @@ func TestResolveBcpFiles(t *testing.T) {
 				t.Errorf("err = %v, want %v", err, backup.ErrNotFound)
 			}
 		})
+
+		t.Run("replica set is not in the source backup", func(t *testing.T) {
+			env := newBcpEnv(t)
+			env.addBackup(t, "base", "", "other", 50, backup.Filelist{{Name: "a.wt", Size: 50}})
+			target := env.addBackup(t, "inc1", "base", rsName, 10, backup.Filelist{{Name: "a.wt", Len: 10, Size: 50}})
+
+			_, _, err := env.svc.resolveBcpFiles(t.Context(), lg, env.stg, mCfg, &restoreCfg{}, target)
+			wantErr := "no data in the source backup base for the replica set rs0"
+			if err == nil || !strings.Contains(err.Error(), wantErr) {
+				t.Errorf("err = %v, want it to contain %q", err, wantErr)
+			}
+		})
 	})
 
 	t.Run("replica set", func(t *testing.T) {
