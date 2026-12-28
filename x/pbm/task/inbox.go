@@ -118,7 +118,7 @@ func (i *Inbox) runBackup(ctx context.Context, a InboxItem, lease clientv3.Lease
 		lg.Error("backup failed", zap.Error(err))
 		return
 	}
-	lg.Info("backup is processed")
+	lg.Info("backup is done")
 }
 
 // runRestore keeps the task's lease alive for as long as the work takes.
@@ -135,7 +135,7 @@ func (i *Inbox) runRestore(ctx context.Context, a InboxItem, lease clientv3.Leas
 		lg.Error("restore failed", zap.Error(err))
 		return
 	}
-	lg.Info("restore is processed")
+	lg.Info("restore is done")
 }
 
 // keepAlive renews the task's lease until ctx is canceled. Every participant

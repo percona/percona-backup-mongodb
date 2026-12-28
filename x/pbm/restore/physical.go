@@ -170,6 +170,9 @@ type mongoCfg struct {
 	cfgConn string            // shardIdentity configsvrConnectionString
 	secOpts *topo.MongodOptsSec
 
+	tmpMongod     *os.Process   // the last mongod started on tmpPort
+	tmpMongodDone chan struct{} // closed when tmpMongod exits
+
 	nodeInfo *topo.NodeInfo
 }
 
@@ -429,14 +432,7 @@ func (r *PhysSvc) Run(
 	//
 	// Should not be set before `r.flush()` as `flush` cleans the dbPath on its
 	// own (which sets the no-return point).
-	lg.Info("copying backup data")
-	err = r.copyFiles(lg, stg, mCfg, rCfg, bData) //todo: see about download stats
-	if err != nil {
-		return errors.Wrap(err, "copy files")
-	}
-
-	pitr := bson.Timestamp{}
-	if err = r.patchSysData(lg, mCfg, rCfg, bData, pitr, nil); err != nil {
+	if err = r.restoreData(lg, stg, mCfg, rCfg, bData); err != nil {
 		return err
 	}
 	lg.Info("restore on node succeed")
@@ -678,13 +674,37 @@ func peekTmpPort(current int) (int, error) {
 // doFullCleanup is node's cleanup strategy for deleting the whole dbpath.
 func (r *PhysSvc) doFullCleanup(lg *zap.Logger, mCfg *mongoCfg) error {
 	lg.Warn("apply full cleanup strategy")
+	// mongod must not write into dbpath while it's being removed
+	if err := killTmpMongod(mCfg); err != nil {
+		return errors.Wrap(err, "kill tmp mongod")
+	}
+
 	err := removeAll(lg, mCfg.dbpath, getInternalLogFileSkipRule())
 	if err != nil {
 		return errors.Wrapf(err, "flush dbpath %s", mCfg.dbpath)
 	}
 
-	// cleanup went file, bug full cleanup represents error in case of restore
-	return errors.New("full cleanup applyed")
+	return nil
+}
+
+// killTmpMongod kills mongod started with startMongo, if it's still running,
+// and waits for it to exit. Its data can't be used afterwards.
+func killTmpMongod(mCfg *mongoCfg) error {
+	if mCfg.tmpMongod == nil {
+		return nil
+	}
+
+	err := mCfg.tmpMongod.Kill()
+	if err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return err
+	}
+
+	select {
+	case <-mCfg.tmpMongodDone:
+		return nil
+	case <-time.After(time.Minute):
+		return errors.New("timeout during waiting for tmp mongod to exit")
+	}
 }
 
 // flush shuts down mongod and removes all data from dbpath.
@@ -921,6 +941,35 @@ func (r *PhysSvc) getTSFromSyncFile(path string) (bson.Timestamp, error) {
 	// 	I: uint32(ctsI),
 	// }, nil
 	return bson.Timestamp{}, nil
+}
+
+// restoreData copies the backup into the flushed dbpath and patches system data.
+// If any of that fails, it wipes dbpath and returns the original error.
+//
+//nolint:nonamedreturns
+func (r *PhysSvc) restoreData(
+	lg *zap.Logger,
+	stg storage.Storage,
+	mCfg *mongoCfg,
+	rCfg *restoreCfg,
+	bData *bcpData,
+) (err error) {
+	defer func() {
+		if err != nil {
+			if cerr := r.doFullCleanup(lg, mCfg); cerr != nil {
+				lg.Error("full cleanup", zap.Error(cerr))
+			}
+		}
+	}()
+
+	lg.Info("copying backup data")
+	err = r.copyFiles(lg, stg, mCfg, rCfg, bData) //todo: see about download stats
+	if err != nil {
+		return errors.Wrap(err, "copy files")
+	}
+
+	pitr := bson.Timestamp{}
+	return r.patchSysData(lg, mCfg, rCfg, bData, pitr, nil)
 }
 
 // patchSysData performs system files/collections related patching data files.
@@ -1580,9 +1629,13 @@ func (r *PhysSvc) startMongo(mCfg *mongoCfg, rCfg *restoreCfg, opts ...string) e
 		return err
 	}
 
+	done := make(chan struct{})
+	mCfg.tmpMongod, mCfg.tmpMongodDone = cmd.Process, done
+
 	// release process resources
 	go func() {
 		err := cmd.Wait()
+		close(done)
 		if err != nil {
 			slog.Printf("mongod process: %v, %s", err, errBuf)
 			mlog := path.Join(mCfg.dbpath, internalMongodLog)

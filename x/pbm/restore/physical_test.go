@@ -732,6 +732,145 @@ func TestStartMongo(t *testing.T) {
 	//todo: add other tests for startMongo
 }
 
+func TestRestoreData(t *testing.T) {
+	const (
+		bcpName = "bcp"
+		rsName  = "rs1"
+	)
+
+	for _, tc := range []struct {
+		name    string
+		files   []backup.File
+		wantErr string
+	}{
+		{
+			name: "dbpath is wiped if copying fails",
+			files: []backup.File{
+				{Name: "first.wt", Fmode: 0o600},
+				{Name: "missing.wt", Fmode: 0o600},
+			},
+			wantErr: "copy files",
+		},
+		{
+			// mongod can't be started without the tmp config
+			name:    "dbpath is wiped if patching fails",
+			files:   []backup.File{{Name: "first.wt", Fmode: 0o600}},
+			wantErr: "prepare data",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stgDir, dbpath := t.TempDir(), t.TempDir()
+			stg, err := fs.New(&fsconfig.Config{Path: stgDir})
+			if err != nil {
+				t.Fatalf("create storage: %v", err)
+			}
+			bcpPath := filepath.Join(stgDir, bcpName, rsName)
+			if err := os.MkdirAll(bcpPath, 0o700); err != nil {
+				t.Fatalf("create backup dir: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(bcpPath, "first.wt"), []byte("data"), 0o600); err != nil {
+				t.Fatalf("write backup file: %v", err)
+			}
+
+			mCfg := &mongoCfg{dbpath: dbpath, nodeInfo: &topo.NodeInfo{SetName: rsName}}
+			bData := &bcpData{files: []files{{
+				BcpName: bcpName,
+				Cmpr:    compress.CompressionTypeNone,
+				Data:    tc.files,
+			}}}
+			core, logs := observer.New(zapcore.DebugLevel)
+
+			physSvc := &PhysSvc{}
+			err = physSvc.restoreData(zap.New(core), stg, mCfg, &restoreCfg{numParallelFiles: 1}, bData)
+			if err == nil {
+				t.Fatal("restoreData: want error")
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error = %q, want it to contain %q", err, tc.wantErr)
+			}
+			// make sure there was something to wipe
+			if logs.FilterMessage("remove path").Len() == 0 {
+				t.Error("no files were removed")
+			}
+			if got := dirNames(t, dbpath); len(got) != 0 {
+				t.Errorf("dbpath content = %v, want none", got)
+			}
+		})
+	}
+}
+
+func TestDoFullCleanup(t *testing.T) {
+	physSvc := &PhysSvc{}
+
+	// newDBpath returns dbpath with data and an internal mongod log
+	newDBpath := func(t *testing.T) string {
+		t.Helper()
+
+		dbpath := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dbpath, "journal"), 0o700); err != nil {
+			t.Fatalf("create dir: %v", err)
+		}
+		for _, name := range []string{"WiredTiger.wt", "journal/log.1", internalMongodLog} {
+			if err := os.WriteFile(filepath.Join(dbpath, name), []byte("data"), 0o600); err != nil {
+				t.Fatalf("write file: %v", err)
+			}
+		}
+		return dbpath
+	}
+	want := []string{internalMongodLog}
+
+	t.Run("mongod was not started", func(t *testing.T) {
+		dbpath := newDBpath(t)
+		if err := physSvc.doFullCleanup(zap.NewNop(), &mongoCfg{dbpath: dbpath}); err != nil {
+			t.Fatalf("doFullCleanup: %v", err)
+		}
+		if got := dirNames(t, dbpath); !slices.Equal(got, want) {
+			t.Errorf("dbpath content = %v, want %v", got, want)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		script string
+		exited bool
+	}{
+		{name: "mongod is running", script: "exec sleep 60"},
+		{name: "mongod has already exited", script: "exit 0", exited: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mongod := filepath.Join(t.TempDir(), "mongod")
+			if err := os.WriteFile(mongod, []byte("#!/bin/sh\n"+tc.script+"\n"), 0o700); err != nil {
+				t.Fatalf("write fake mongod: %v", err)
+			}
+			tmpConf, err := os.CreateTemp(t.TempDir(), "")
+			if err != nil {
+				t.Fatalf("create tmp config: %v", err)
+			}
+			defer tmpConf.Close()
+
+			mCfg := &mongoCfg{dbpath: newDBpath(t), tmpConf: tmpConf}
+			if err := physSvc.startMongo(mCfg, &restoreCfg{mongod: mongod}); err != nil {
+				t.Fatalf("startMongo: %v", err)
+			}
+			if tc.exited {
+				<-mCfg.tmpMongodDone
+			}
+
+			if err := physSvc.doFullCleanup(zap.NewNop(), mCfg); err != nil {
+				t.Fatalf("doFullCleanup: %v", err)
+			}
+			select {
+			case <-mCfg.tmpMongodDone:
+			default:
+				t.Fatal("mongod is still running")
+			}
+			if got := dirNames(t, mCfg.dbpath); !slices.Equal(got, want) {
+				t.Errorf("dbpath content=%v, want=%v", got, want)
+			}
+		})
+	}
+}
+
 // bcpEnv is a service with an empty backup repo and an empty backup storage.
 type bcpEnv struct {
 	svc *PhysSvc
@@ -920,4 +1059,19 @@ func writeLockFile(t *testing.T, dbpath string, content []byte) {
 	if err := os.WriteFile(filepath.Join(dbpath, mongofslock), content, 0o600); err != nil {
 		t.Fatalf("write lock file: %v", err)
 	}
+}
+
+// dirNames returns sorted names of everything within dir.
+func dirNames(t *testing.T, dir string) []string {
+	t.Helper()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
 }
