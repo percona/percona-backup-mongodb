@@ -399,6 +399,11 @@ func (r *PhysSvc) Run(
 		return err
 	}
 
+	if err = r.setTmpConf(mCfg, rCfg, bData); err != nil {
+		return errors.Wrap(err, "set tmp config")
+	}
+	defer r.rmTmpConf(lg, mCfg)
+
 	pTS, err = b.AdvanceWithLog(ctx, lg, PhaseRunning, isSharded, pTS)
 	if err != nil {
 		return err
@@ -1560,10 +1565,10 @@ func (r *PhysSvc) startMongo(mCfg *mongoCfg, rCfg *restoreCfg, opts ...string) e
 	// PBM-1779: disable TTL Monitor during restore (all mongod restarts)
 	opts = append(opts, []string{"--setParameter", "ttlMonitorEnabled=false"}...)
 
-	if mCfg.tmpConf != nil {
-		opts = append(opts, []string{"-f", mCfg.tmpConf.Name()}...)
+	if mCfg.tmpConf == nil {
+		return errors.New("tmp mongod config is not set")
 	}
-
+	opts = append(opts, []string{"-f", mCfg.tmpConf.Name()}...)
 	opts = append(opts, []string{"--logpath", path.Join(mCfg.dbpath, internalMongodLog)}...)
 
 	errBuf := &bytes.Buffer{}
@@ -1598,21 +1603,12 @@ func (r *PhysSvc) startMongo(mCfg *mongoCfg, rCfg *restoreCfg, opts ...string) e
 }
 
 // setTmpConf creates mongod tmp config file for patching data files.
-func (r *PhysSvc) setTmpConf(mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData, xopts *topo.MongodOpts) error {
+func (r *PhysSvc) setTmpConf(mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData) error {
 	opts := &topo.MongodOpts{}
 	opts.Storage = *topo.NewMongodOptsStorage()
-	if xopts != nil {
-		opts.Storage = xopts.Storage
-	} else if bData.bcp != nil {
-		setName := MakeReverseRSMapFunc(rCfg.rsMap)(mCfg.nodeInfo.SetName)
-		for _, v := range bData.bcp.Replsets {
-			if v.Name == setName {
-				if v.MongodOpts != nil {
-					opts.Storage = v.MongodOpts.Storage
-				}
-				break
-			}
-		}
+	setName := MakeReverseRSMapFunc(rCfg.rsMap)(mCfg.nodeInfo.SetName)
+	if rs := getRS(bData.bcp, setName); rs != nil && rs.MongodOpts != nil {
+		opts.Storage = rs.MongodOpts.Storage
 	}
 
 	opts.Net.BindIP = "localhost"
@@ -1620,27 +1616,33 @@ func (r *PhysSvc) setTmpConf(mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData, x
 	opts.Storage.DBpath = mCfg.dbpath
 	opts.Security = mCfg.secOpts
 
-	var err error
-	mCfg.tmpConf, err = os.CreateTemp("", "pbmMongdTmpConf")
+	f, err := os.CreateTemp("", "pbmMongdTmpConf")
 	if err != nil {
 		return errors.Wrap(err, "create tmp config")
 	}
-	defer mCfg.tmpConf.Close()
+	defer f.Close()
 
-	enc := yaml.NewEncoder(mCfg.tmpConf)
-	err = enc.Encode(opts)
-	if err != nil {
+	if err := writeMongodOpts(f, opts); err != nil {
+		_ = os.Remove(f.Name())
+		return err
+	}
+
+	mCfg.tmpConf = f
+	return nil
+}
+
+// writeMongodOpts writes mongod options to the local file in the YAML format.
+func writeMongodOpts(f *os.File, opts *topo.MongodOpts) error {
+	enc := yaml.NewEncoder(f)
+	if err := enc.Encode(opts); err != nil {
 		return errors.Wrap(err, "encode options")
 	}
-	err = enc.Close()
-	if err != nil {
+	if err := enc.Close(); err != nil {
 		return errors.Wrap(err, "close encoder")
 	}
-	err = mCfg.tmpConf.Sync()
-	if err != nil {
+	if err := f.Sync(); err != nil {
 		return errors.Wrap(err, "fsync")
 	}
-
 	return nil
 }
 
@@ -1650,12 +1652,12 @@ func (r *PhysSvc) rmTmpConf(lg *zap.Logger, mCfg *mongoCfg) {
 		return
 	}
 
-	lg.Debug("rm tmp conf")
+	lg.Debug("remove tmp mongod config file")
 	err := os.Remove(mCfg.tmpConf.Name())
 	if err != nil {
 		lg.Error(
 			"remove tmp config",
-			zap.String("tmp-conf-name", mCfg.tmpConf.Name()),
+			zap.String("tmpConfFileName", mCfg.tmpConf.Name()),
 			zap.Error(err),
 		)
 	}

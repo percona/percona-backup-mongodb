@@ -20,6 +20,8 @@ import (
 	"github.com/testcontainers/testcontainers-go/wait"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/percona/percona-backup-mongodb/x/pbm/backup"
 	"github.com/percona/percona-backup-mongodb/x/pbm/compress"
@@ -597,6 +599,137 @@ func TestWaitMgoShutdown(t *testing.T) {
 			t.Errorf("error = %v, want %v", err, os.ErrNotExist)
 		}
 	})
+}
+
+func TestSetTmpConf(t *testing.T) {
+	const (
+		rsName = "rs1"
+		dbpath = "/data/node"
+		port   = 28017
+	)
+
+	bcpStorage := topo.NewMongodOptsStorage()
+	bcpStorage.DBpath = "/data/backup"
+	bcpStorage.DirectoryPerDB = true
+	bcpStorage.WiredTiger.CollectionConfig.BlockCompressor = "zstd"
+
+	// everything but dbpath comes from the backup
+	wantStorage := *bcpStorage
+	wantStorage.DBpath = dbpath
+	wantDefault := *topo.NewMongodOptsStorage()
+	wantDefault.DBpath = dbpath
+
+	encrypted := true
+	keyFile := "/etc/mongod.key"
+	secOpts := &topo.MongodOptsSec{EnableEncryption: &encrypted, EncryptionKeyFile: &keyFile}
+
+	for _, tc := range []struct {
+		name     string
+		replsets []backup.BackupReplset
+		rsMap    map[string]string
+		secOpts  *topo.MongodOptsSec
+		want     topo.MongodOptsStorage
+	}{
+		{
+			name: "storage options of the node's replica set",
+			replsets: []backup.BackupReplset{
+				{Name: "rs0", MongodOpts: &topo.MongodOpts{Storage: *topo.NewMongodOptsStorage()}},
+				{Name: rsName, MongodOpts: &topo.MongodOpts{Storage: *bcpStorage}},
+			},
+			want: wantStorage,
+		},
+		{
+			name: "storage options of the mapped replica set",
+			replsets: []backup.BackupReplset{
+				{Name: rsName, MongodOpts: &topo.MongodOpts{Storage: *topo.NewMongodOptsStorage()}},
+				{Name: "source", MongodOpts: &topo.MongodOpts{Storage: *bcpStorage}},
+			},
+			rsMap: map[string]string{"source": rsName},
+			want:  wantStorage,
+		},
+		{
+			name:     "defaults if the backup has no mongod options",
+			replsets: []backup.BackupReplset{{Name: rsName}},
+			want:     wantDefault,
+		},
+		{
+			name:     "security options of the node",
+			replsets: []backup.BackupReplset{{Name: rsName}},
+			secOpts:  secOpts,
+			want:     wantDefault,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TMPDIR", t.TempDir())
+			mCfg := &mongoCfg{
+				dbpath:   dbpath,
+				tmpPort:  port,
+				secOpts:  tc.secOpts,
+				nodeInfo: &topo.NodeInfo{SetName: rsName},
+			}
+			bData := &bcpData{bcp: &backup.BackupMeta{Replsets: tc.replsets}}
+
+			physSvc := &PhysSvc{}
+			if err := physSvc.setTmpConf(mCfg, &restoreCfg{rsMap: tc.rsMap}, bData); err != nil {
+				t.Fatalf("setTmpConf: %v", err)
+			}
+
+			got, err := GetMongodConfig(mCfg.tmpConf.Name())
+			if err != nil {
+				t.Fatalf("read tmp config: %v", err)
+			}
+			if got.Net.BindIP != "localhost" || got.Net.Port != port {
+				t.Errorf("net = %+v, want localhost:%d", got.Net, port)
+			}
+			if got.Storage != tc.want {
+				t.Errorf("storage = %+v, want %+v", got.Storage, tc.want)
+			}
+			if !reflect.DeepEqual(got.Security, tc.secOpts) {
+				t.Errorf("security = %+v, want %+v", got.Security, tc.secOpts)
+			}
+		})
+	}
+}
+
+func TestRmTmpConf(t *testing.T) {
+	physSvc := &PhysSvc{}
+
+	t.Run("removes the config", func(t *testing.T) {
+		f, err := os.CreateTemp(t.TempDir(), "")
+		if err != nil {
+			t.Fatalf("create tmp config: %v", err)
+		}
+		defer f.Close()
+
+		physSvc.rmTmpConf(zap.NewNop(), &mongoCfg{tmpConf: f})
+		if _, err := os.Stat(f.Name()); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("stat tmp config: got %v, want %v", err, os.ErrNotExist)
+		}
+	})
+
+	t.Run("config was not created", func(t *testing.T) {
+		core, logs := observer.New(zapcore.DebugLevel)
+
+		physSvc.rmTmpConf(zap.New(core), &mongoCfg{})
+		if logs.Len() != 0 {
+			t.Errorf("logs = %+v, want none", logs.All())
+		}
+	})
+}
+
+func TestStartMongo(t *testing.T) {
+	t.Run("tmp config is not set", func(t *testing.T) {
+		physSvc := &PhysSvc{}
+		err := physSvc.startMongo(&mongoCfg{dbpath: t.TempDir()}, &restoreCfg{mongod: "mongod"})
+		if err == nil {
+			t.Fatal("startMongo: want error")
+		}
+		if wantErr := "tmp mongod config is not set"; !strings.Contains(err.Error(), wantErr) {
+			t.Errorf("error = %q, want it to contain %q", err, wantErr)
+		}
+	})
+
+	//todo: add other tests for startMongo
 }
 
 // bcpEnv is a service with an empty backup repo and an empty backup storage.
