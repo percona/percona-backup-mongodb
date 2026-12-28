@@ -96,6 +96,7 @@ func TestCheckBackup(t *testing.T) {
 }
 
 func TestResolveBcpFiles(t *testing.T) {
+	lg := zap.NewNop()
 	const rsName = "rs0"
 	mCfg := &mongoCfg{nodeInfo: &topo.NodeInfo{SetName: rsName}}
 
@@ -109,7 +110,7 @@ func TestResolveBcpFiles(t *testing.T) {
 			}
 			bcp := env.addBackup(t, "bcp", "", rsName, 60, list)
 
-			got, size, err := env.svc.resolveBcpFiles(t.Context(), env.stg, mCfg, &restoreCfg{}, bcp)
+			got, size, err := env.svc.resolveBcpFiles(t.Context(), lg, env.stg, mCfg, &restoreCfg{}, bcp)
 			if err != nil {
 				t.Fatalf("resolveBcpFiles: %v", err)
 			}
@@ -137,7 +138,7 @@ func TestResolveBcpFiles(t *testing.T) {
 				}},
 			}
 
-			got, size, err := env.svc.resolveBcpFiles(t.Context(), env.stg, mCfg, &restoreCfg{}, bcp)
+			got, size, err := env.svc.resolveBcpFiles(t.Context(), lg, env.stg, mCfg, &restoreCfg{}, bcp)
 			if err != nil {
 				t.Fatalf("resolveBcpFiles: %v", err)
 			}
@@ -157,7 +158,7 @@ func TestResolveBcpFiles(t *testing.T) {
 				{Name: "/data/db/journal/WiredTigerLog.1", Size: 30},
 			})
 
-			got, _, err := env.svc.resolveBcpFiles(t.Context(), env.stg, mCfg, &restoreCfg{}, bcp)
+			got, _, err := env.svc.resolveBcpFiles(t.Context(), lg, env.stg, mCfg, &restoreCfg{}, bcp)
 			if err != nil {
 				t.Fatalf("resolveBcpFiles: %v", err)
 			}
@@ -189,7 +190,7 @@ func TestResolveBcpFiles(t *testing.T) {
 				{Name: "new.wt", Off: 0, Len: 2, Size: 2},
 			})
 
-			got, size, err := env.svc.resolveBcpFiles(t.Context(), env.stg, mCfg, &restoreCfg{}, target)
+			got, size, err := env.svc.resolveBcpFiles(t.Context(), lg, env.stg, mCfg, &restoreCfg{}, target)
 			if err != nil {
 				t.Fatalf("resolveBcpFiles: %v", err)
 			}
@@ -222,7 +223,7 @@ func TestResolveBcpFiles(t *testing.T) {
 				{Name: "a.wt", Off: 0, Len: 10, Size: 50},
 			})
 
-			_, size, err := env.svc.resolveBcpFiles(t.Context(), env.stg, mCfg, &restoreCfg{}, target)
+			_, size, err := env.svc.resolveBcpFiles(t.Context(), lg, env.stg, mCfg, &restoreCfg{}, target)
 			if err != nil {
 				t.Fatalf("resolveBcpFiles: %v", err)
 			}
@@ -242,7 +243,7 @@ func TestResolveBcpFiles(t *testing.T) {
 				unchanged("root.wt"),
 			})
 
-			got, _, err := env.svc.resolveBcpFiles(t.Context(), env.stg, mCfg, &restoreCfg{}, target)
+			got, _, err := env.svc.resolveBcpFiles(t.Context(), lg, env.stg, mCfg, &restoreCfg{}, target)
 			if err != nil {
 				t.Fatalf("resolveBcpFiles: %v", err)
 			}
@@ -263,7 +264,7 @@ func TestResolveBcpFiles(t *testing.T) {
 			env := newBcpEnv(t)
 			target := env.addBackup(t, "inc1", "base", rsName, 10, backup.Filelist{{Name: "a.wt"}})
 
-			_, _, err := env.svc.resolveBcpFiles(t.Context(), env.stg, mCfg, &restoreCfg{}, target)
+			_, _, err := env.svc.resolveBcpFiles(t.Context(), lg, env.stg, mCfg, &restoreCfg{}, target)
 			if !errors.Is(err, backup.ErrNotFound) {
 				t.Errorf("err = %v, want %v", err, backup.ErrNotFound)
 			}
@@ -277,7 +278,7 @@ func TestResolveBcpFiles(t *testing.T) {
 			bcp := env.addBackup(t, "bcp", "", "source", 50, list)
 			rCfg := &restoreCfg{rsMap: map[string]string{"source": rsName}}
 
-			got, _, err := env.svc.resolveBcpFiles(t.Context(), env.stg, mCfg, rCfg, bcp)
+			got, _, err := env.svc.resolveBcpFiles(t.Context(), lg, env.stg, mCfg, rCfg, bcp)
 			if err != nil {
 				t.Fatalf("resolveBcpFiles: %v", err)
 			}
@@ -291,7 +292,7 @@ func TestResolveBcpFiles(t *testing.T) {
 			env := newBcpEnv(t)
 			bcp := env.addBackup(t, "bcp", "", "other", 50, backup.Filelist{{Name: "a.wt"}})
 
-			_, _, err := env.svc.resolveBcpFiles(t.Context(), env.stg, mCfg, &restoreCfg{}, bcp)
+			_, _, err := env.svc.resolveBcpFiles(t.Context(), lg, env.stg, mCfg, &restoreCfg{}, bcp)
 			if err == nil || !strings.Contains(err.Error(), "no data in the backup for the replica set rs0") {
 				t.Errorf("err = %v, want no data for rs0", err)
 			}
@@ -305,7 +306,7 @@ func TestResolveBcpFiles(t *testing.T) {
 			t.Fatalf("delete filelist: %v", err)
 		}
 
-		_, _, err := env.svc.resolveBcpFiles(t.Context(), env.stg, mCfg, &restoreCfg{}, bcp)
+		_, _, err := env.svc.resolveBcpFiles(t.Context(), lg, env.stg, mCfg, &restoreCfg{}, bcp)
 		if err == nil || !strings.Contains(err.Error(), "open filelist") {
 			t.Errorf("err = %v, want open filelist error", err)
 		}
@@ -357,7 +358,7 @@ func TestResolveBcpFiles(t *testing.T) {
 					t.Fatalf("get backup: %v", err)
 				}
 
-				bcpFiles, size, err := env.svc.resolveBcpFiles(t.Context(), env.stg, mCfg, &restoreCfg{}, bcp)
+				bcpFiles, size, err := env.svc.resolveBcpFiles(t.Context(), lg, env.stg, mCfg, &restoreCfg{}, bcp)
 				if err != nil {
 					t.Fatalf("resolveBcpFiles: %v", err)
 				}
@@ -616,7 +617,7 @@ func newBcpEnv(t *testing.T) *bcpEnv {
 		t.Fatalf("create storage: %v", err)
 	}
 
-	return &bcpEnv{svc: &PhysSvc{lg: zap.NewNop(), bcpRepo: bcpRepo}, stg: stg}
+	return &bcpEnv{svc: &PhysSvc{bcpRepo: bcpRepo}, stg: stg}
 }
 
 // addBackup stores the backup's metadata in the repo and its filelist on the

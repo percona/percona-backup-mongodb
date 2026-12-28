@@ -387,7 +387,7 @@ func (r *PhysSvc) Run(
 	}
 	rCfg := r.resolveCfgParams(mCfg, cfg, &opts)
 
-	bData, err := r.prepareBackup(ctx, stg, mCfg, rCfg, opts.BackupName)
+	bData, err := r.prepareBackup(ctx, lg, stg, mCfg, rCfg, opts.BackupName)
 	if err != nil {
 		return err
 	}
@@ -410,7 +410,7 @@ func (r *PhysSvc) Run(
 
 	// On this stage, mongod is gonna be turned off.
 	lg.Info("stopping mongod and flushing old data")
-	err = r.flush(ctx, mCfg, rCfg)
+	err = r.flush(ctx, lg, mCfg, rCfg)
 	if err != nil {
 		return err
 	}
@@ -425,13 +425,13 @@ func (r *PhysSvc) Run(
 	// Should not be set before `r.flush()` as `flush` cleans the dbPath on its
 	// own (which sets the no-return point).
 	lg.Info("copying backup data")
-	err = r.copyFiles(stg, mCfg, rCfg, bData) //todo: see about download stats
+	err = r.copyFiles(lg, stg, mCfg, rCfg, bData) //todo: see about download stats
 	if err != nil {
 		return errors.Wrap(err, "copy files")
 	}
 
 	pitr := bson.Timestamp{}
-	if err = r.patchSysData(mCfg, rCfg, bData, pitr, nil); err != nil {
+	if err = r.patchSysData(lg, mCfg, rCfg, bData, pitr, nil); err != nil {
 		return err
 	}
 	lg.Info("restore on node succeed")
@@ -671,9 +671,9 @@ func peekTmpPort(current int) (int, error) {
 }
 
 // doFullCleanup is node's cleanup strategy for deleting the whole dbpath.
-func (r *PhysSvc) doFullCleanup(mCfg *mongoCfg) error {
-	r.lg.Warn("apply full cleanup strategy")
-	err := removeAll(mCfg.dbpath, r.lg, getInternalLogFileSkipRule())
+func (r *PhysSvc) doFullCleanup(lg *zap.Logger, mCfg *mongoCfg) error {
+	lg.Warn("apply full cleanup strategy")
+	err := removeAll(lg, mCfg.dbpath, getInternalLogFileSkipRule())
 	if err != nil {
 		return errors.Wrapf(err, "flush dbpath %s", mCfg.dbpath)
 	}
@@ -684,21 +684,21 @@ func (r *PhysSvc) doFullCleanup(mCfg *mongoCfg) error {
 
 // flush shuts down mongod and removes all data from dbpath.
 // All nodes in the cluster do it in parallel, without waiting for each other.
-func (r *PhysSvc) flush(ctx context.Context, mCfg *mongoCfg, rCfg *restoreCfg) error {
-	r.lg.Debug("shutting down server")
+func (r *PhysSvc) flush(ctx context.Context, lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg) error {
+	lg.Debug("shutting down server")
 	err := nodeShutdown(ctx, r.nodeConn)
 	if err != nil && isNonRecoverableShutdownErr(err) {
 		return errors.Wrap(err, "shutdown server")
 	}
 
-	r.lg.Debug("waiting for the node to shutdown")
+	lg.Debug("waiting for the node to shutdown")
 	err = waitMgoShutdown(mCfg.dbpath, rCfg.mongodShutdownTimeout)
 	if err != nil {
 		return errors.Wrap(err, "shutdown")
 	}
 
 	// fallback strategy is disabled, just wipe-up everything in dbpath
-	err = removeAll(mCfg.dbpath, r.lg)
+	err = removeAll(lg, mCfg.dbpath)
 	if err != nil {
 		return errors.Wrapf(err, "remove db path")
 	}
@@ -921,28 +921,29 @@ func (r *PhysSvc) getTSFromSyncFile(path string) (bson.Timestamp, error) {
 // patchSysData performs system files/collections related patching data files.
 // It uses a few mongod restarts during that process.
 func (r *PhysSvc) patchSysData(
+	lg *zap.Logger,
 	mCfg *mongoCfg,
 	rCfg *restoreCfg,
 	bData *bcpData,
 	pitr bson.Timestamp,
 	stats *phys.RestoreShardStat,
 ) error {
-	r.lg.Info("preparing data")
-	err := r.prepareData(mCfg, rCfg, bData)
+	lg.Info("preparing data")
+	err := r.prepareData(lg, mCfg, rCfg, bData)
 	if err != nil {
 		return errors.Wrap(err, "prepare data")
 	}
 
-	r.lg.Info("recovering oplog as standalone")
-	err = r.recoverStandaloneFromOplog(mCfg, rCfg)
+	lg.Info("recovering oplog as standalone")
+	err = r.recoverStandaloneFromOplog(lg, mCfg, rCfg)
 	if err != nil {
 		return errors.Wrap(err, "recover oplog as standalone")
 	}
 
 	// apply pitr here
 
-	r.lg.Info("clean-up and reset replicaset config")
-	err = r.resetRS(mCfg, rCfg, bData)
+	lg.Info("clean-up and reset replicaset config")
+	err = r.resetRS(lg, mCfg, rCfg, bData)
 	if err != nil {
 		return errors.Wrap(err, "clean-up, rs_reset")
 	}
@@ -959,7 +960,7 @@ var rmFromDatadir = map[string]struct{}{
 }
 
 // removes obsolete files from the datadir
-func (r *PhysSvc) cleanupDatadir(mCfg *mongoCfg, bData *bcpData, bcpFiles []backup.File) error {
+func (r *PhysSvc) cleanupDatadir(lg *zap.Logger, mCfg *mongoCfg, bData *bcpData, bcpFiles []backup.File) error {
 	var rm func(f string) bool
 
 	needFiles := bcpFiles
@@ -995,10 +996,10 @@ func (r *PhysSvc) cleanupDatadir(mCfg *mongoCfg, bData *bcpData, bcpFiles []back
 			return nil
 		}
 
-		r.lg.Debug("remove file during cleanup", zap.String("file-name", p))
+		lg.Debug("remove file during cleanup", zap.String("file-name", p))
 		err = os.Remove(p)
 		if err != nil {
-			r.lg.Error(
+			lg.Error(
 				"datadir cleanup: remove file",
 				zap.String("file-name", p),
 				zap.Error(err),
@@ -1067,13 +1068,19 @@ func (r *PhysSvc) planCopyFiles(mCfg *mongoCfg, bData *bcpData, setName string) 
 	return jobs
 }
 
-func (r *PhysSvc) copyFiles(stg storage.Storage, mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData) error {
+func (r *PhysSvc) copyFiles(
+	lg *zap.Logger,
+	stg storage.Storage,
+	mCfg *mongoCfg,
+	rCfg *restoreCfg,
+	bData *bcpData,
+) error {
 	setName := MakeReverseRSMapFunc(rCfg.rsMap)(mCfg.nodeInfo.SetName)
 	jobs := r.planCopyFiles(mCfg, bData, setName)
 
 	numWorkers := rCfg.numParallelFiles
 	if numWorkers > 1 {
-		r.lg.Info(
+		lg.Info(
 			"downloading data",
 			zap.Int("files-in-parallel", numWorkers),
 		)
@@ -1106,7 +1113,7 @@ func (r *PhysSvc) copyFiles(stg storage.Storage, mCfg *mongoCfg, rCfg *restoreCf
 			}
 			// directory-only entry: nothing to copy.
 			if len(job.ops) == 0 {
-				r.lg.Info(
+				lg.Info(
 					"create dir",
 					zap.String("dir-name", filepath.Dir(job.dst)),
 				)
@@ -1120,7 +1127,7 @@ func (r *PhysSvc) copyFiles(stg storage.Storage, mCfg *mongoCfg, rCfg *restoreCf
 				if err := egCtx.Err(); err != nil {
 					return err
 				}
-				if err := r.copyFile(stg, rCfg, op.src, job.dst, op.fMeta, op.cmpr, cpBuf); err != nil {
+				if err := r.copyFile(lg, stg, rCfg, op.src, job.dst, op.fMeta, op.cmpr, cpBuf); err != nil {
 					return err
 				}
 			}
@@ -1136,6 +1143,7 @@ func (r *PhysSvc) copyFiles(stg storage.Storage, mCfg *mongoCfg, rCfg *restoreCf
 
 // copyFile copies file from the storage into local FS.
 func (r *PhysSvc) copyFile(
+	lg *zap.Logger,
 	stg storage.Storage,
 	rCfg *restoreCfg,
 	src, dst string,
@@ -1143,7 +1151,7 @@ func (r *PhysSvc) copyFile(
 	cType compress.CompressionType,
 	cpbuf []byte,
 ) error {
-	r.lg.Info(
+	lg.Info(
 		"copying file",
 		zap.String("src", src),
 		zap.String("dst", dst),
@@ -1195,7 +1203,7 @@ func (r *PhysSvc) copyFile(
 	return nil
 }
 
-func (r *PhysSvc) getLasOpTime(mCfg *mongoCfg, rCfg *restoreCfg) (bson.Timestamp, error) {
+func (r *PhysSvc) getLasOpTime(lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg) (bson.Timestamp, error) {
 	err := r.startMongo(mCfg, rCfg, "--dbpath", mCfg.dbpath,
 		"--setParameter", "disableLogicalSessionCacheRefresh=true")
 	if err != nil {
@@ -1228,11 +1236,11 @@ func (r *PhysSvc) getLasOpTime(mCfg *mongoCfg, rCfg *restoreCfg) (bson.Timestamp
 		return ts, errors.Errorf("get the timestamp of record %v", rb)
 	}
 
-	err = r.shutdown(mCfg, rCfg, c)
+	err = r.shutdown(lg, mCfg, rCfg, c)
 	return ts, err
 }
 
-func (r *PhysSvc) prepareData(mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData) error {
+func (r *PhysSvc) prepareData(lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData) error {
 	err := r.startMongo(mCfg, rCfg, "--dbpath", mCfg.dbpath,
 		"--setParameter", "disableLogicalSessionCacheRefresh=true")
 	if err != nil {
@@ -1271,7 +1279,7 @@ func (r *PhysSvc) prepareData(mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData) 
 		return errors.Wrap(err, "insert to replset.minvalid")
 	}
 
-	r.lg.Debug("oplogTruncateAfterPoint", zap.Any("restoreTS", bData.restoreTS))
+	lg.Debug("oplogTruncateAfterPoint", zap.Any("restoreTS", bData.restoreTS))
 	_, err = c.Database("local").
 		Collection("replset.oplogTruncateAfterPoint").
 		InsertOne(ctx,
@@ -1284,15 +1292,15 @@ func (r *PhysSvc) prepareData(mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData) 
 		return errors.Wrap(err, "set oplogTruncateAfterPoint")
 	}
 
-	return r.shutdown(mCfg, rCfg, c)
+	return r.shutdown(lg, mCfg, rCfg, c)
 }
 
-func (r *PhysSvc) shutdown(mCfg *mongoCfg, rCfg *restoreCfg, c *mongo.Client) error {
+func (r *PhysSvc) shutdown(lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg, c *mongo.Client) error {
 	timeout := rCfg.mongodShutdownTimeout
 	err := shutdownImpl(c, mCfg.dbpath, false, mCfg.tmpPort, timeout)
 	if err != nil {
 		if strings.Contains(err.Error(), "ConflictingOperationInProgress") {
-			r.lg.Warn(
+			lg.Warn(
 				"try force shutdown",
 				zap.NamedError("reason", err),
 			)
@@ -1326,7 +1334,7 @@ func shutdownImpl(c *mongo.Client, dbpath string, force bool, port int, timeout 
 	return nil
 }
 
-func (r *PhysSvc) recoverStandaloneFromOplog(mCfg *mongoCfg, rCfg *restoreCfg) error {
+func (r *PhysSvc) recoverStandaloneFromOplog(lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg) error {
 	err := r.startMongo(mCfg, rCfg, "--dbpath", mCfg.dbpath,
 		"--setParameter", "recoverFromOplogAsStandalone=true",
 		"--setParameter", "takeUnstableCheckpointOnShutdown=true")
@@ -1339,10 +1347,10 @@ func (r *PhysSvc) recoverStandaloneFromOplog(mCfg *mongoCfg, rCfg *restoreCfg) e
 		return errors.Wrap(err, "connect to mongo")
 	}
 
-	return r.shutdown(mCfg, rCfg, c)
+	return r.shutdown(lg, mCfg, rCfg, c)
 }
 
-func (r *PhysSvc) resetRS(mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData) error {
+func (r *PhysSvc) resetRS(lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData) error {
 	err := r.startMongo(mCfg, rCfg, "--dbpath", mCfg.dbpath,
 		"--setParameter", "disableLogicalSessionCacheRefresh=true",
 		"--setParameter", "skipShardingConfigurationChecks=true")
@@ -1442,7 +1450,7 @@ func (r *PhysSvc) resetRS(mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData) erro
 		if err == nil || !strings.Contains(err.Error(), "(BackgroundOperationInProgressForNamespace)") {
 			break
 		}
-		r.lg.Debug("drop config.system.sessions: BackgroundOperationInProgressForNamespace, retrying")
+		lg.Debug("drop config.system.sessions: BackgroundOperationInProgressForNamespace, retrying")
 		time.Sleep(time.Second * time.Duration(i+1))
 	}
 	if err != nil {
@@ -1467,7 +1475,7 @@ func (r *PhysSvc) resetRS(mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData) erro
 		return errors.Wrapf(err, "update rs.member host to %s", mCfg.nodeInfo.Me)
 	}
 
-	return r.shutdown(mCfg, rCfg, c)
+	return r.shutdown(lg, mCfg, rCfg, c)
 }
 
 func (r *PhysSvc) getShardMapping(mCfg *mongoCfg, rCfg *restoreCfg, bcp *backup.BackupMeta) map[string]string {
@@ -1637,15 +1645,15 @@ func (r *PhysSvc) setTmpConf(mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData, x
 }
 
 // rmTmpConf removes mongod tmp config file created with setTmpConf.
-func (r *PhysSvc) rmTmpConf(mCfg *mongoCfg) {
+func (r *PhysSvc) rmTmpConf(lg *zap.Logger, mCfg *mongoCfg) {
 	if mCfg.tmpConf == nil {
 		return
 	}
 
-	r.lg.Debug("rm tmp conf")
+	lg.Debug("rm tmp conf")
 	err := os.Remove(mCfg.tmpConf.Name())
 	if err != nil {
-		r.lg.Error(
+		lg.Error(
 			"remove tmp config",
 			zap.String("tmp-conf-name", mCfg.tmpConf.Name()),
 			zap.Error(err),
@@ -1670,6 +1678,7 @@ func (r *PhysSvc) rmTmpConf(mCfg *mongoCfg) {
 // in this method.
 func (r *PhysSvc) resolveBcpFiles(
 	ctx context.Context,
+	lg *zap.Logger,
 	stg storage.Storage,
 	mCfg *mongoCfg,
 	rCfg *restoreCfg,
@@ -1726,7 +1735,7 @@ func (r *PhysSvc) resolveBcpFiles(
 			}
 		}
 		if is1058 {
-			r.lg.Debug(
+			lg.Debug(
 				"issue PBM-1058 detected in backup",
 				zap.String("backupName", bcp.Name),
 				zap.String("dbpath", data.dbpath),
@@ -1743,7 +1752,7 @@ func (r *PhysSvc) resolveBcpFiles(
 			break
 		}
 
-		r.lg.Debug(
+		lg.Debug(
 			"get source backup",
 			zap.String("sourceBackup", bcp.SrcBackup),
 		)
@@ -1858,6 +1867,7 @@ func checkBackup(bcp *backup.BackupMeta) error {
 
 func (r *PhysSvc) prepareBackup(
 	ctx context.Context,
+	lg *zap.Logger,
 	stg storage.Storage,
 	mCfg *mongoCfg,
 	rCfg *restoreCfg,
@@ -1890,12 +1900,14 @@ func (r *PhysSvc) prepareBackup(
 	if err != nil {
 		return nil, errors.Wrap(err, "check mongod binary")
 	}
-	r.lg.Debug("mongod binary: %s, version: %s",
-		zap.String("mongodVer", rCfg.mongod),
-		zap.String("mongodBackupVer", mv),
+	lg.Debug("mongod binary info and backup version",
+		zap.String("mongodBin", rCfg.mongod),
+		zap.String("mongodBinVer", mv),
+		zap.String("mongodBackupVer", bcp.MongoVersion),
+		zap.String("mongodNodeVer", mgoV.String()),
 	)
 
-	bcpFiles, bcpSizeRS, err := r.resolveBcpFiles(ctx, stg, mCfg, rCfg, bcp)
+	bcpFiles, bcpSizeRS, err := r.resolveBcpFiles(ctx, lg, stg, mCfg, rCfg, bcp)
 	if err != nil {
 		return nil, errors.Wrap(err, "get data for restore")
 	}
@@ -2024,7 +2036,7 @@ func moveAll(lg *zap.Logger, fromDir, toDir string, toIgnore []string) error {
 // todo: convert to method
 // removeAll removes all files and directories from specified dir.
 // It ignores files selected with filesSkipRules parameter.
-func removeAll(dir string, lg *zap.Logger, fileSkipRules ...fileSkipRule) error {
+func removeAll(lg *zap.Logger, dir string, fileSkipRules ...fileSkipRule) error {
 	d, err := os.Open(dir)
 	if err != nil {
 		return errors.Wrap(err, "open dir")
