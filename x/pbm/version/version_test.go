@@ -1,8 +1,15 @@
 package version
 
 import (
+	"context"
 	"strings"
 	"testing"
+
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/modules/mongodb"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 func TestCompatibility(t *testing.T) {
@@ -186,4 +193,69 @@ func TestPBMSupport(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGetServerVersions(t *testing.T) {
+	t.Run("replica set", func(t *testing.T) {
+		t.Parallel()
+		m := startMongo(t, mongodb.WithReplicaSet("rs0"))
+		want, err := GetMongoVersion(t.Context(), m)
+		if err != nil {
+			t.Fatalf("GetMongoVersion: %v", err)
+		}
+
+		// FCV can be lower than the version of mongod
+		for _, wantFCV := range []string{"8.0", "7.0"} {
+			err := m.Database("admin").RunCommand(t.Context(), bson.D{
+				{"setFeatureCompatibilityVersion", wantFCV},
+				{"confirm", true},
+			}).Err()
+			if err != nil {
+				t.Fatalf("set FCV %s: %v", wantFCV, err)
+			}
+
+			mongoVer, fcv, err := GetServerVersions(t.Context(), m)
+			if err != nil {
+				t.Fatalf("GetServerVersions: %v", err)
+			}
+			if mongoVer != want.VersionString || fcv != wantFCV {
+				t.Errorf("versions = (%q, %q), want (%q, %q)", mongoVer, fcv, want.VersionString, wantFCV)
+			}
+		}
+	})
+
+	t.Run("replica set isn't initiated", func(t *testing.T) {
+		t.Parallel()
+		m := startMongo(t, testcontainers.WithCmdArgs("--replSet", "rs0"))
+
+		mongoVer, fcv, err := GetServerVersions(t.Context(), m)
+		if err != nil {
+			t.Fatalf("GetServerVersions: %v", err)
+		}
+		if !strings.HasPrefix(mongoVer, "8.0.") || fcv != "" {
+			t.Errorf("versions = (%q, %q), want 8.0.x without FCV", mongoVer, fcv)
+		}
+	})
+}
+
+// startMongo starts mongod in a container and returns a direct connection to it.
+func startMongo(t *testing.T, opts ...testcontainers.ContainerCustomizer) *mongo.Client {
+	t.Helper()
+
+	ctr, err := mongodb.Run(t.Context(), "percona/percona-server-mongodb:8.0", opts...)
+	testcontainers.CleanupContainer(t, ctr, testcontainers.StopTimeout(0))
+	if err != nil {
+		t.Fatalf("start mongod: %v", err)
+	}
+	endpoint, err := ctr.PortEndpoint(t.Context(), "27017/tcp", "")
+	if err != nil {
+		t.Fatalf("get endpoint: %v", err)
+	}
+	m, err := mongo.Connect(options.Client().ApplyURI("mongodb://" + endpoint).SetDirect(true))
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Disconnect(context.Background()) })
+
+	return m
 }

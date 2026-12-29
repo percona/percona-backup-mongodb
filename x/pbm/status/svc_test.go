@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/modules/mongodb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -328,6 +330,45 @@ func TestRefreshLocal(t *testing.T) {
 		doc, _ := storedDoc(t, cli, "self")
 		if want := (SubsysStatus{Err: "restore in progress"}); !doc.RstMode || doc.AgentStatus != want {
 			t.Errorf("stored doc = %+v, want restore mode with %+v", doc, want)
+		}
+	})
+}
+
+func TestLocalMongoInfo(t *testing.T) {
+	t.Run("agent without mongod", func(t *testing.T) {
+		s, _ := newTestSvc(t, "self", RoleWorker, 0, nil)
+
+		got, err := s.localMongoInfo(t.Context())
+		if err != nil {
+			t.Fatalf("localMongoInfo: %v", err)
+		}
+		if got != (MongoInfo{}) {
+			t.Errorf("mongo info = %+v, want empty", got)
+		}
+	})
+
+	t.Run("versions are available to all agents", func(t *testing.T) {
+		cli := newEtcdClient(t)
+		s, fp := newTestSvc(t, "self", RoleWorker, 0, NewRepo(cli))
+		s.nodeConn = startMongoRS(t)
+		want, err := version.GetMongoVersion(t.Context(), s.nodeConn)
+		if err != nil {
+			t.Fatalf("GetMongoVersion: %v", err)
+		}
+
+		s.refreshLocal(t.Context())
+		peer, _ := newTestSvc(t, "peer", RoleWorker, 0, NewRepo(cli))
+		peer.apply(t.Context(), StatusEvent{Kind: MemberUp, Name: "self", Alive: true, Payload: fp.last})
+
+		for _, svc := range []*Svc{s, peer} {
+			m, err := svc.GetMember("self")
+			if err != nil {
+				t.Fatalf("GetMember from %s: %v", svc.name, err)
+			}
+			if mi := m.MongoInfo; mi.SetName != "rs0" || mi.MongoVersion != want.VersionString || mi.FCV != "8.0" {
+				t.Errorf("mongo info from %s = %+v, want rs0 with version %s and FCV 8.0",
+					svc.name, mi, want.VersionString)
+			}
 		}
 	})
 }
@@ -826,6 +867,29 @@ func newTestSvcWithLogger(lg *zap.Logger, name string, role Role, apiPort int, r
 	s.SetPublisher(fp)
 	s.SetRepo(repo)
 	return s, fp
+}
+
+// startMongoRS starts a single-node replica set in a container and returns
+// a direct connection to it.
+func startMongoRS(t *testing.T) *mongo.Client {
+	t.Helper()
+
+	ctr, err := mongodb.Run(t.Context(), "percona/percona-server-mongodb:8.0", mongodb.WithReplicaSet("rs0"))
+	testcontainers.CleanupContainer(t, ctr, testcontainers.StopTimeout(0))
+	if err != nil {
+		t.Fatalf("start mongod: %v", err)
+	}
+	endpoint, err := ctr.PortEndpoint(t.Context(), "27017/tcp", "")
+	if err != nil {
+		t.Fatalf("get endpoint: %v", err)
+	}
+	m, err := mongo.Connect(options.Client().ApplyURI("mongodb://" + endpoint).SetDirect(true))
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Disconnect(context.Background()) })
+
+	return m
 }
 
 // newUnreachableMongo returns a client for a closed port.

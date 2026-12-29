@@ -188,12 +188,6 @@ func (s *PhysSvc) Run(
 	}
 	isSharded := agent.MongoInfo.Sharded
 
-	// todo: read this from status
-	mVer, err := version.GetMongoVersion(ctx, s.nodeConn)
-	if err != nil {
-		return errors.Wrap(err, "mongodb version")
-	}
-
 	b, err := phasesync.New(ctx, s.ccDB, phasesync.Options{
 		Prefix: phasePrefix(name),
 		ID:     s.agentID,
@@ -247,7 +241,15 @@ func (s *PhysSvc) Run(
 				balancer = topo.BalancerModeOn
 			}
 		}
-		err = s.initMeta(ctx, name, opts.Compression, balancer, startTime.Unix(), mVer)
+		err = s.initMeta(
+			ctx,
+			name,
+			opts.Compression,
+			balancer,
+			startTime.Unix(),
+			agent.MongoInfo.MongoVersion,
+			agent.MongoInfo.FCV,
+		)
 		if err != nil {
 			return errors.Wrap(err, "init meta")
 		}
@@ -273,7 +275,7 @@ func (s *PhysSvc) Run(
 		Node:         agent.MongoInfo.Me,
 		PBMVersion:   version.Current().Version,
 		IsConfigSvr:  &agent.MongoInfo.ConfigSvr,
-		MongoVersion: mVer.VersionString,
+		MongoVersion: agent.MongoInfo.MongoVersion,
 		Status:       StatusInProgress,
 	}
 
@@ -297,6 +299,12 @@ func (s *PhysSvc) Run(
 			}
 		}
 	}()
+
+	// The status service has no version if the last read of the local mongod failed.
+	// Backup without the version can't be restored.
+	if agent.MongoInfo.MongoVersion == "" {
+		return errors.New("unknown mongodb version")
+	}
 
 	if isLeader && isSharded && balancer == topo.BalancerModeOn {
 		if err = s.stopBalancer(ctx, lg); err != nil {
@@ -443,7 +451,8 @@ func (s *PhysSvc) initMeta(
 	compression compress.CompressionType,
 	balancer topo.BalancerMode,
 	startTime int64,
-	mongoVer version.MongoVersion,
+	mongoVer string,
+	fcv string,
 ) error {
 	meta := &BackupMeta{
 		Type:        defs.PhysicalBackup,
@@ -455,16 +464,11 @@ func (s *PhysSvc) initMeta(
 		LastWriteTS:    bson.Timestamp{T: 1, I: 1},
 		FirstWriteTS:   bson.Timestamp{T: 1, I: 1},
 		PBMVersion:     version.Current().Version,
-		MongoVersion:   mongoVer.PSMDBVersion,
+		MongoVersion:   mongoVer,
+		FCV:            fcv,
 		BalancerStatus: balancer,
 		StartTime:      startTime,
 	}
-
-	fcv, err := version.GetFCV(ctx, s.nodeConn)
-	if err != nil {
-		return errors.Wrap(err, "get featureCompatibilityVersion")
-	}
-	meta.FCV = fcv
 
 	// todo: shards remap data
 

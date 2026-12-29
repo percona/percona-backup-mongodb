@@ -336,6 +336,34 @@ func (f FeatureSupport) BackupType(t defs.BackupType) error {
 	return nil
 }
 
+// GetServerVersions returns the version of mongod and its feature compatibility
+// version (in that order), using a single command.
+// FCV is empty if mongod doesn't report it, e.g. when its replica set isn't initiated yet.
+func GetServerVersions(ctx context.Context, m *mongo.Client) (string, string, error) {
+	res := m.Database("admin").RunCommand(ctx, bson.D{
+		{"serverStatus", 1},
+		{"none", 1}, // leaves out all sections that aren't requested
+		{"featureCompatibilityVersion", 1},
+	})
+
+	var status struct {
+		Version string `bson:"version"`
+		FCV     *struct {
+			Major int `bson:"major"`
+			Minor int `bson:"minor"`
+		} `bson:"featureCompatibilityVersion"`
+	}
+	if err := res.Decode(&status); err != nil {
+		return "", "", errors.Wrap(err, "cmd: serverStatus")
+	}
+
+	fcv := ""
+	if status.FCV != nil {
+		fcv = fmt.Sprintf("%d.%d", status.FCV.Major, status.FCV.Minor)
+	}
+	return status.Version, fcv, nil
+}
+
 func GetFCV(ctx context.Context, m *mongo.Client) (string, error) {
 	res := m.Database("admin").RunCommand(ctx, bson.D{
 		{"getParameter", 1},

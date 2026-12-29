@@ -267,6 +267,81 @@ func TestSaveNodeError(t *testing.T) {
 	})
 }
 
+func TestInitMeta(t *testing.T) {
+	repo := newTestRepo(t)
+	physSvc := &PhysSvc{repo: repo}
+
+	if err := physSvc.initMeta(t.Context(), "rst", "bcp", 100, "8.0.34-15", "7.0"); err != nil {
+		t.Fatalf("initMeta: %v", err)
+	}
+
+	got, err := repo.Get(t.Context(), "rst")
+	if err != nil {
+		t.Fatalf("get restore: %v", err)
+	}
+	want := &RestoreMeta{
+		Type:         defs.PhysicalBackup,
+		Name:         "rst",
+		Backup:       "bcp",
+		Status:       StatusInProgress,
+		Replsets:     []RestoreReplset{},
+		PBMVersion:   version.Current().Version,
+		MongoVersion: "8.0.34-15",
+		FCV:          "7.0",
+		StartTime:    100,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("meta = %+v, want %+v", got, want)
+	}
+}
+
+func TestPrepareBackup(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		mongoVer string
+		wantErr  string
+	}{
+		{
+			name:    "mongod version is not known",
+			wantErr: "unknown mongodb version",
+		},
+		{
+			name:     "backup is from another mongod version",
+			mongoVer: "7.0.50-26",
+			wantErr:  "backup's Mongo version (8.0.34-15) is not compatible with Mongo 7.0.50-26",
+		},
+		{
+			// versions match, so the mongod binary is checked next
+			name:     "backup is from the same major version",
+			mongoVer: "8.0.4-1",
+			wantErr:  "check mongod binary",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newBcpEnv(t)
+			bcp := &backup.BackupMeta{
+				Name:         "bcp",
+				Type:         defs.PhysicalBackup,
+				Status:       backup.StatusDone,
+				PBMVersion:   version.Current().Version,
+				MongoVersion: "8.0.34-15",
+			}
+			if err := env.svc.bcpRepo.Insert(t.Context(), bcp); err != nil {
+				t.Fatalf("insert backup: %v", err)
+			}
+			rCfg := &restoreCfg{mongod: filepath.Join(t.TempDir(), "missing-mongod")}
+
+			_, err := env.svc.prepareBackup(t.Context(), zap.NewNop(), env.stg, &mongoCfg{}, rCfg, "bcp", tc.mongoVer)
+			if err == nil {
+				t.Fatal("prepareBackup: want error")
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error = %q, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestResolveBcpFiles(t *testing.T) {
 	lg := zap.NewNop()
 	const rsName = "rs0"

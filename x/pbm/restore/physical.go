@@ -438,7 +438,7 @@ func (r *PhysSvc) Run(
 	}
 	rCfg := r.resolveCfgParams(mCfg, cfg, &opts)
 
-	bData, err := r.prepareBackup(ctx, lg, stg, mCfg, rCfg, opts.BackupName)
+	bData, err := r.prepareBackup(ctx, lg, stg, mCfg, rCfg, opts.BackupName, agent.MongoInfo.MongoVersion)
 	if err != nil {
 		return err
 	}
@@ -570,13 +570,6 @@ func (s *PhysSvc) initMeta(
 		FCV:          fcv,
 		StartTime:    startTime,
 	}
-
-	// todo: injet version
-	fcv, err := version.GetFCV(ctx, s.nodeConn)
-	if err != nil {
-		return errors.Wrap(err, "get featureCompatibilityVersion")
-	}
-	meta.FCV = fcv
 
 	return s.repo.Insert(ctx, meta)
 }
@@ -738,7 +731,7 @@ func (r *PhysSvc) prepareBackup(
 	stg storage.Storage,
 	mCfg *mongoCfg,
 	rCfg *restoreCfg,
-	backupName string,
+	backupName, mongoVer string,
 ) (*bcpData, error) {
 	bcp, err := r.bcpRepo.Get(ctx, backupName)
 	if err != nil {
@@ -749,18 +742,14 @@ func (r *PhysSvc) prepareBackup(
 		return nil, err
 	}
 
-	// todo: use status svc
-	mgoV, err := version.GetMongoVersion(ctx, r.nodeConn)
-	if err != nil {
-		return nil, errors.Wrap(err, "define mongo version")
-	}
-	if len(mgoV.Version) < 1 {
-		return nil, errors.New("define mongo version: empty version")
+	// the status service has no version if the last read of the local mongod failed
+	if mongoVer == "" {
+		return nil, errors.New("unknown mongodb version")
 	}
 
-	if semver.Compare(majmin(bcp.MongoVersion), majmin(mgoV.VersionString)) != 0 {
+	if semver.Compare(majmin(bcp.MongoVersion), majmin(mongoVer)) != 0 {
 		return nil, errors.Errorf("backup's Mongo version (%s) is not compatible with Mongo %s",
-			bcp.MongoVersion, mgoV.VersionString)
+			bcp.MongoVersion, mongoVer)
 	}
 
 	mv, err := r.checkMongod(rCfg, bcp.MongoVersion)
@@ -771,7 +760,7 @@ func (r *PhysSvc) prepareBackup(
 		zap.String("mongodBin", rCfg.mongod),
 		zap.String("mongodBinVer", mv),
 		zap.String("mongodBackupVer", bcp.MongoVersion),
-		zap.String("mongodNodeVer", mgoV.String()),
+		zap.String("mongodNodeVer", mongoVer),
 	)
 
 	bcpFiles, bcpSizeRS, err := r.resolveBcpFiles(ctx, lg, stg, mCfg, rCfg, bcp)

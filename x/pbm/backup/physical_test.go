@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -10,6 +11,8 @@ import (
 	"github.com/percona/percona-backup-mongodb/x/pbm/compress"
 	"github.com/percona/percona-backup-mongodb/x/pbm/defs"
 	"github.com/percona/percona-backup-mongodb/x/pbm/errors"
+	"github.com/percona/percona-backup-mongodb/x/pbm/topo"
+	"github.com/percona/percona-backup-mongodb/x/pbm/version"
 )
 
 func TestOptionsValidate(t *testing.T) {
@@ -153,6 +156,39 @@ func TestResolveFirstLastWriteForCluster(t *testing.T) {
 			t.Errorf("got %v, %v, want zero timestamps", fw, lw)
 		}
 	})
+}
+
+func TestInitMeta(t *testing.T) {
+	repo := newTestRepo(t)
+	physSvc := &PhysSvc{repo: repo}
+
+	err := physSvc.initMeta(
+		t.Context(), "bcp", compress.CompressionTypeS2, topo.BalancerModeOn, 100, "8.0.34-15", "7.0")
+	if err != nil {
+		t.Fatalf("initMeta: %v", err)
+	}
+
+	got, err := repo.Get(t.Context(), "bcp")
+	if err != nil {
+		t.Fatalf("get backup: %v", err)
+	}
+	want := &BackupMeta{
+		Type:           defs.PhysicalBackup,
+		Name:           "bcp",
+		Compression:    compress.CompressionTypeS2,
+		Status:         StatusInProgress,
+		Replsets:       []BackupReplset{},
+		LastWriteTS:    bson.Timestamp{T: 1, I: 1},
+		FirstWriteTS:   bson.Timestamp{T: 1, I: 1},
+		PBMVersion:     version.Current().Version,
+		MongoVersion:   "8.0.34-15",
+		FCV:            "7.0",
+		BalancerStatus: topo.BalancerModeOn,
+		StartTime:      100,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("meta = %+v, want %+v", got, want)
+	}
 }
 
 func TestRunNotAttached(t *testing.T) {

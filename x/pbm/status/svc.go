@@ -79,8 +79,8 @@ type MongoInfo struct {
 	Hidden       bool
 	Passive      bool
 	ArbiterOnly  bool
-	MongoVersion string // todo: implement this
-	FCV          string // todo: implement this
+	MongoVersion string
+	FCV          string
 	Status       string
 }
 
@@ -543,17 +543,23 @@ func (s *Svc) localMongoInfo(ctx context.Context) (MongoInfo, error) {
 	if err != nil {
 		return MongoInfo{}, errors.Wrap(err, "get local node info")
 	}
+	mongoVer, fcv, err := version.GetServerVersions(ctx, s.nodeConn)
+	if err != nil {
+		return MongoInfo{}, errors.Wrap(err, "get local mongod version")
+	}
 
 	return MongoInfo{
-		SetName:     ni.SetName,
-		Me:          ni.Me,
-		Sharded:     ni.IsSharded(),
-		ConfigSvr:   ni.IsConfigSrv(),
-		IsPrimary:   ni.IsPrimary,
-		Secondary:   ni.Secondary,
-		Hidden:      ni.Hidden,
-		Passive:     ni.Passive,
-		ArbiterOnly: ni.ArbiterOnly,
+		SetName:      ni.SetName,
+		Me:           ni.Me,
+		Sharded:      ni.IsSharded(),
+		ConfigSvr:    ni.IsConfigSrv(),
+		IsPrimary:    ni.IsPrimary,
+		Secondary:    ni.Secondary,
+		Hidden:       ni.Hidden,
+		Passive:      ni.Passive,
+		ArbiterOnly:  ni.ArbiterOnly,
+		MongoVersion: mongoVer,
+		FCV:          fcv,
 	}, nil
 }
 
