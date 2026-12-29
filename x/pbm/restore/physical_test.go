@@ -30,6 +30,7 @@ import (
 	"github.com/percona/percona-backup-mongodb/x/pbm/connect"
 	"github.com/percona/percona-backup-mongodb/x/pbm/defs"
 	"github.com/percona/percona-backup-mongodb/x/pbm/errors"
+	"github.com/percona/percona-backup-mongodb/x/pbm/status"
 	"github.com/percona/percona-backup-mongodb/x/pbm/storage"
 	"github.com/percona/percona-backup-mongodb/x/pbm/storage/fs"
 	"github.com/percona/percona-backup-mongodb/x/pbm/topo"
@@ -102,6 +103,71 @@ func TestCheckBackup(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.wantErr) {
 				t.Errorf("checkBackup: got %q, want=%s", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestCheckReplsets(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		bcp     []string // replica sets in the backup
+		cluster []string // replica set of each agent, empty if it has no mongod
+		rsMap   map[string]string
+		wantErr string // empty if the replica sets match
+	}{
+		{
+			name:    "same replica sets",
+			bcp:     []string{"cfg", "rs1"},
+			cluster: []string{"rs1", "rs1", "cfg", ""},
+		},
+		{
+			name:    "shards are missing in the backup",
+			bcp:     []string{"cfg", "rs1"},
+			cluster: []string{"rs3", "cfg", "rs2", "rs1", "rs2"},
+			wantErr: "no data in the backup for the replica sets: rs2, rs3",
+		},
+		{
+			name:    "shards are missing in the cluster",
+			bcp:     []string{"rs3", "cfg", "rs2", "rs1"},
+			cluster: []string{"cfg", "rs1"},
+			wantErr: "replica sets from the backup are not in the cluster: rs2, rs3",
+		},
+		{
+			name:    "mapped names",
+			bcp:     []string{"cfg", "source"},
+			cluster: []string{"cfg", "target"},
+			rsMap:   map[string]string{"source": "target"},
+		},
+		{
+			name:    "swapped names",
+			bcp:     []string{"rs1", "rs2"},
+			cluster: []string{"rs1", "rs2"},
+			rsMap:   map[string]string{"rs1": "rs2", "rs2": "rs1"},
+		},
+		{
+			name:    "different names without the mapping",
+			bcp:     []string{"cfg", "source"},
+			cluster: []string{"cfg", "target"},
+			wantErr: "no data in the backup for the replica sets: target",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bcp := &backup.BackupMeta{}
+			for _, rs := range tc.bcp {
+				bcp.Replsets = append(bcp.Replsets, backup.BackupReplset{Name: rs})
+			}
+			var members []status.AgentInfo
+			for _, rs := range tc.cluster {
+				members = append(members, status.AgentInfo{MongoInfo: status.MongoInfo{SetName: rs}})
+			}
+
+			var got string
+			if err := checkReplsets(bcp, members, tc.rsMap); err != nil {
+				got = err.Error()
+			}
+			if got != tc.wantErr {
+				t.Errorf("checkReplsets error = %q, want %q", got, tc.wantErr)
 			}
 		})
 	}

@@ -44,11 +44,7 @@ import (
 	"github.com/percona/percona-backup-mongodb/x/pbm/version"
 )
 
-var (
-	ErrInvalidOptions     = errors.New("invalid restore options")
-	ErrNoDataForShard     = errors.New("no data for shard")
-	ErrNoDataForConfigsvr = errors.New("no data for the config server")
-)
+var ErrInvalidOptions = errors.New("invalid restore options")
 
 // todo: put this into phasesync
 // phasePrefix is the namespace the agents of one backup sync their phases in.
@@ -209,6 +205,9 @@ func (r *PhysSvc) Start(ctx context.Context, opts Options) (*task.Task, error) {
 		return nil, errors.Wrap(err, "get backup metadata")
 	}
 	if err := checkBackup(bcp); err != nil {
+		return nil, errors.Wrap(ErrInvalidOptions, err.Error())
+	}
+	if err := checkReplsets(bcp, r.statusSvc.GetAllMembers(), opts.RSMap); err != nil {
 		return nil, errors.Wrap(ErrInvalidOptions, err.Error())
 	}
 
@@ -1928,6 +1927,40 @@ func checkBackup(bcp *backup.BackupMeta) error {
 	return nil
 }
 
+// checkReplsets verifies that the backup and the cluster have the same replica sets.
+func checkReplsets(bcp *backup.BackupMeta, members []status.AgentInfo, rsMap map[string]string) error {
+	mapRevRS := MakeReverseRSMapFunc(rsMap)
+	cluster := make(map[string]bool) // names as they are in the backup
+	var notInBackup []string
+	for _, m := range members {
+		setName := m.MongoInfo.SetName
+		if setName == "" || cluster[mapRevRS(setName)] {
+			continue
+		}
+		cluster[mapRevRS(setName)] = true
+		if getRS(bcp, mapRevRS(setName)) == nil {
+			notInBackup = append(notInBackup, setName)
+		}
+	}
+	if len(notInBackup) > 0 {
+		slices.Sort(notInBackup)
+		return errors.Errorf("no data in the backup for the replica sets: %s", strings.Join(notInBackup, ", "))
+	}
+
+	var notInCluster []string
+	for _, rs := range bcp.Replsets {
+		if !cluster[rs.Name] {
+			notInCluster = append(notInCluster, rs.Name)
+		}
+	}
+	if len(notInCluster) > 0 {
+		slices.Sort(notInCluster)
+		return errors.Errorf("replica sets from the backup are not in the cluster: %s", strings.Join(notInCluster, ", "))
+	}
+
+	return nil
+}
+
 func (r *PhysSvc) prepareBackup(
 	ctx context.Context,
 	lg *zap.Logger,
@@ -1996,22 +2029,6 @@ func (r *PhysSvc) prepareBackup(
 	}
 	if len(nors) > 0 {
 		return nil, errors.Errorf("extra/unknown replica set found in the backup: %s", strings.Join(nors, ","))
-	}
-
-	setName := mapRevRS(mCfg.nodeInfo.SetName)
-
-	var ok bool
-	for _, v := range bcp.Replsets {
-		if v.Name == setName {
-			ok = true
-			break
-		}
-	}
-	if !ok {
-		if mCfg.nodeInfo.IsLeader() {
-			return nil, ErrNoDataForConfigsvr
-		}
-		return nil, ErrNoDataForShard
 	}
 
 	return &bcpData{
