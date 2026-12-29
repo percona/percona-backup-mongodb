@@ -22,6 +22,7 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
+	"gopkg.in/yaml.v2"
 
 	"github.com/percona/percona-backup-mongodb/x/pbm/backup"
 	"github.com/percona/percona-backup-mongodb/x/pbm/compress"
@@ -762,7 +763,7 @@ func TestSetTmpConf(t *testing.T) {
 				t.Fatalf("setTmpConf: %v", err)
 			}
 
-			got, err := GetMongodConfig(mCfg.tmpConf.Name())
+			got, err := getMongodConfig(mCfg.tmpConf.Name())
 			if err != nil {
 				t.Fatalf("read tmp config: %v", err)
 			}
@@ -1162,4 +1163,18 @@ func dirNames(t *testing.T, dir string) []string {
 		names = append(names, e.Name())
 	}
 	return names
+}
+
+// getMongodConfig reads mongod options from the config file.
+func getMongodConfig(mongodCfg string) (*topo.MongodOpts, error) {
+	mOpts := &topo.MongodOpts{}
+	buf, err := os.ReadFile(mongodCfg)
+	if err != nil {
+		return nil, errors.Wrap(err, "unable to read mongod config file")
+	}
+	err = yaml.UnmarshalStrict(buf, mOpts)
+	if err != nil {
+		return nil, errors.Wrap(err, "unable to unmarshal mongod config file")
+	}
+	return mOpts, nil
 }

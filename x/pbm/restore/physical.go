@@ -21,7 +21,6 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 	"go.uber.org/zap"
 	"golang.org/x/mod/semver"
@@ -180,6 +179,15 @@ type bcpData struct {
 	restoreTS bson.Timestamp
 }
 
+type files struct {
+	BcpName string
+	Cmpr    compress.CompressionType
+	Data    []backup.File
+
+	// dbpath to cut from destination if there is any (see PBM-1058)
+	dbpath string
+}
+
 // restoreCfg is the settings of a single restore, resolved from the PBM config
 // and the restore options.
 type restoreCfg struct {
@@ -212,6 +220,58 @@ func (r *PhysSvc) Start(ctx context.Context, opts Options) (*task.Task, error) {
 	}
 
 	return r.composer.Restore(ctx, newRestoreName(), opts)
+}
+
+// checkBackup verifies, by its metadata only, that the backup can be restored.
+func checkBackup(bcp *backup.BackupMeta) error {
+	if bcp.Type != defs.PhysicalBackup && bcp.Type != defs.IncrementalBackup {
+		return errors.Errorf("backup type %s is not supported by physical restore", bcp.Type)
+	}
+
+	if bcp.Status != backup.StatusDone {
+		return errors.Errorf("backup wasn't successful: status: %s, error: %s", bcp.Status, bcp.Error)
+	}
+
+	if !version.CompatibleWith(bcp.PBMVersion, version.BreakingChangesMap[bcp.Type]) {
+		return errors.Errorf("backup version (v%s) is not compatible with PBM v%s",
+			bcp.PBMVersion, version.Current().Version)
+	}
+
+	return nil
+}
+
+// checkReplsets verifies that the backup and the cluster have the same replica sets.
+func checkReplsets(bcp *backup.BackupMeta, members []status.AgentInfo, rsMap map[string]string) error {
+	mapRevRS := MakeReverseRSMapFunc(rsMap)
+	cluster := make(map[string]bool) // names as they are in the backup
+	var notInBackup []string
+	for _, m := range members {
+		setName := m.MongoInfo.SetName
+		if setName == "" || cluster[mapRevRS(setName)] {
+			continue
+		}
+		cluster[mapRevRS(setName)] = true
+		if getRS(bcp, mapRevRS(setName)) == nil {
+			notInBackup = append(notInBackup, setName)
+		}
+	}
+	if len(notInBackup) > 0 {
+		slices.Sort(notInBackup)
+		return errors.Errorf("no data in the backup for the replica sets: %s", strings.Join(notInBackup, ", "))
+	}
+
+	var notInCluster []string
+	for _, rs := range bcp.Replsets {
+		if !cluster[rs.Name] {
+			notInCluster = append(notInCluster, rs.Name)
+		}
+	}
+	if len(notInCluster) > 0 {
+		slices.Sort(notInCluster)
+		return errors.Errorf("replica sets from the backup are not in the cluster: %s", strings.Join(notInCluster, ", "))
+	}
+
+	return nil
 }
 
 func newRestoreName() string {
@@ -634,24 +694,6 @@ func (r *PhysSvc) resolveCfgParams(mCfg *mongoCfg, cfg *config.Config, opts *Opt
 	}
 }
 
-type files struct {
-	BcpName string
-	Cmpr    compress.CompressionType
-	Data    []backup.File
-
-	// dbpath to cut from destination if there is any (see PBM-1058)
-	dbpath string
-}
-
-func (r *PhysSvc) closeStorages() {
-	//todo: provide logic
-	// storage.Close(r.bcpStg, r.log)
-	// r.bcpStg = nil
-	//
-	// storage.Close(r.stg, r.log)
-	// r.stg = nil
-}
-
 // peeks a random free port in a range [minPort, maxPort]
 func peekTmpPort(current int) (int, error) {
 	const (
@@ -671,83 +713,317 @@ func peekTmpPort(current int) (int, error) {
 	return -1, errors.Errorf("can't find unused port in range [%d, %d]", current, current+rng)
 }
 
-// doFullCleanup is node's cleanup strategy for deleting the whole dbpath.
-func (r *PhysSvc) doFullCleanup(lg *zap.Logger, mCfg *mongoCfg) error {
-	lg.Warn("apply full cleanup strategy")
-	// mongod must not write into dbpath while it's being removed
-	if err := killTmpMongod(mCfg); err != nil {
-		return errors.Wrap(err, "kill tmp mongod")
-	}
-
-	err := removeAll(lg, mCfg.dbpath, getInternalLogFileSkipRule())
+func (r *PhysSvc) prepareBackup(
+	ctx context.Context,
+	lg *zap.Logger,
+	stg storage.Storage,
+	mCfg *mongoCfg,
+	rCfg *restoreCfg,
+	backupName string,
+) (*bcpData, error) {
+	bcp, err := r.bcpRepo.Get(ctx, backupName)
 	if err != nil {
-		return errors.Wrapf(err, "flush dbpath %s", mCfg.dbpath)
+		return nil, errors.Wrap(err, "get backup metadata")
 	}
 
+	if err := checkBackup(bcp); err != nil {
+		return nil, err
+	}
+
+	// todo: use status svc
+	mgoV, err := version.GetMongoVersion(ctx, r.nodeConn)
+	if err != nil {
+		return nil, errors.Wrap(err, "define mongo version")
+	}
+	if len(mgoV.Version) < 1 {
+		return nil, errors.New("define mongo version: empty version")
+	}
+
+	if semver.Compare(majmin(bcp.MongoVersion), majmin(mgoV.VersionString)) != 0 {
+		return nil, errors.Errorf("backup's Mongo version (%s) is not compatible with Mongo %s",
+			bcp.MongoVersion, mgoV.VersionString)
+	}
+
+	mv, err := r.checkMongod(rCfg, bcp.MongoVersion)
+	if err != nil {
+		return nil, errors.Wrap(err, "check mongod binary")
+	}
+	lg.Debug("mongod binary info and backup version",
+		zap.String("mongodBin", rCfg.mongod),
+		zap.String("mongodBinVer", mv),
+		zap.String("mongodBackupVer", bcp.MongoVersion),
+		zap.String("mongodNodeVer", mgoV.String()),
+	)
+
+	bcpFiles, bcpSizeRS, err := r.resolveBcpFiles(ctx, lg, stg, mCfg, rCfg, bcp)
+	if err != nil {
+		return nil, errors.Wrap(err, "get data for restore")
+	}
+
+	// todo: not necessary probably
+	s, err := topo.ClusterMembers(ctx, r.leadConn.MongoClient())
+	if err != nil {
+		return nil, errors.Wrap(err, "get cluster members")
+	}
+
+	// todo: write this validation simpler
+	mapRevRS := MakeReverseRSMapFunc(rCfg.rsMap)
+	fl := make(map[string]topo.Shard, len(s))
+	for _, rs := range s {
+		fl[mapRevRS(rs.RS)] = rs
+	}
+
+	var nors []string
+	for _, sh := range bcp.Replsets {
+		if _, ok := fl[sh.Name]; !ok {
+			nors = append(nors, sh.Name)
+		}
+	}
+	if len(nors) > 0 {
+		return nil, errors.Errorf("extra/unknown replica set found in the backup: %s", strings.Join(nors, ","))
+	}
+
+	return &bcpData{
+		bcp:       bcp,
+		files:     bcpFiles,
+		bcpSizeRS: bcpSizeRS,
+		restoreTS: bcp.LastWriteTS,
+	}, nil
+}
+
+// ensure mongod for internal restarts is available and matches
+// the backup's version
+//
+//nolint:nonamedreturns
+func (r *PhysSvc) checkMongod(rCfg *restoreCfg, needVersion string) (version string, err error) {
+	cmd := exec.Command(rCfg.mongod, "--version")
+
+	stderr := &bytes.Buffer{}
+	stdout := &bytes.Buffer{}
+
+	cmd.Stderr = stderr
+	cmd.Stdout = stdout
+
+	err = cmd.Run()
+	if err != nil {
+		return "", errors.Errorf("run: %v. stderr: %s", err, stderr)
+	}
+
+	_, v, ok := strings.Cut(strings.Split(stdout.String(), "\n")[0], "db version ")
+	if !ok {
+		return "", errors.Errorf("parse version from output %s", stdout.String())
+	}
+
+	if semver.Compare(majmin(needVersion), majmin(v)) != 0 {
+		return "", errors.Errorf("backup's Mongo version (%s) is not compatible with mongod %s", needVersion, v)
+	}
+
+	return v, nil
+}
+
+func majmin(v string) string {
+	if len(v) == 0 {
+		return v
+	}
+
+	if v[0] != 'v' {
+		v = "v" + v
+	}
+
+	return semver.MajorMinor(v)
+}
+
+// resolveBcpFiles returns the replset files that have to be copied to the target
+// during the restore.
+// For non-incremental backups it's just the content of backups files (data) and
+// journals. For the incrementals, it will gather files from preceding backups
+// traveling back in time from the target backup up to the closest base.
+// `Off == -1 && Len == -1` means the file remains unchanged since the last
+// backup and there is no data in this backup. We need such info in
+// the target backup to know which files from preceding backups should be
+// restored. Only files listed in the target backup will be restored.
+//
+// The restore should be done in reverse order. Applying files (diffs)
+// starting from the base and moving forward in time up to the target backup.
+//
+// Additionally total uncompressed backup size for RS is callculated
+// in this method.
+func (r *PhysSvc) resolveBcpFiles(
+	ctx context.Context,
+	lg *zap.Logger,
+	stg storage.Storage,
+	mCfg *mongoCfg,
+	rCfg *restoreCfg,
+	bcp *backup.BackupMeta,
+) ([]files, int64, error) {
+	setName := MakeReverseRSMapFunc(rCfg.rsMap)(mCfg.nodeInfo.SetName)
+	rs := getRS(bcp, setName)
+	if rs == nil {
+		return nil, 0, errors.Errorf("no data in the backup for the replica set %s", setName)
+	}
+
+	if version.HasFilelistFile(bcp.PBMVersion) {
+		filelistPath := path.Join(bcp.Name, setName, backup.FilelistName)
+		rdr, err := stg.SourceReader(filelistPath)
+		if err != nil {
+			return nil, 0, errors.Wrapf(err, "open filelist %q", filelistPath)
+		}
+		defer rdr.Close()
+
+		filelist, err := backup.ReadFilelist(rdr)
+		rdr.Close()
+		if err != nil {
+			return nil, 0, errors.Wrap(err, "parse filelist")
+		}
+
+		rs.Files = filelist
+	}
+
+	targetFiles := make(map[string]bool)
+	for _, f := range append(rs.Files, rs.Journal...) {
+		targetFiles[f.Name] = false
+	}
+
+	var bcpFiles []files
+	bcpSizeRS := rs.SizeUncompressed
+
+	for {
+		data := files{
+			BcpName: bcp.Name,
+			Cmpr:    bcp.Compression,
+			Data:    []backup.File{},
+		}
+		// todo: can be removed or at least refactored
+		// PBM-1058
+		var is1058 bool
+		for _, f := range append(rs.Files, rs.Journal...) {
+			if _, ok := targetFiles[f.Name]; ok && f.Off >= 0 && f.Len >= 0 {
+				data.Data = append(data.Data, f)
+				targetFiles[f.Name] = true
+
+				if data.dbpath == "" {
+					is1058, data.dbpath = findDBpath(f.Name)
+				}
+			}
+		}
+		if is1058 {
+			lg.Debug(
+				"issue PBM-1058 detected in backup",
+				zap.String("backupName", bcp.Name),
+				zap.String("dbpath", data.dbpath),
+			)
+		}
+
+		bcpFiles = append(bcpFiles, data)
+
+		if bcp.SrcBackup == "" {
+			// if base backup doesn't have size, we cannot calculate total size
+			if rs.SizeUncompressed == 0 {
+				bcpSizeRS = 0 // zero is used as the flag
+			}
+			break
+		}
+
+		lg.Debug(
+			"get source backup",
+			zap.String("sourceBackup", bcp.SrcBackup),
+		)
+		var err error
+		bcp, err = r.bcpRepo.Get(ctx, bcp.SrcBackup)
+		if err != nil {
+			return nil, 0, errors.Wrapf(err, "get source backup")
+		}
+		rs = getRS(bcp, setName)
+		if rs == nil {
+			return nil, 0, errors.Errorf("no data in the source backup %s for the replica set %s", bcp.Name, setName)
+		}
+		bcpSizeRS += rs.SizeUncompressed
+
+		// todo: remove file list check, and extract this into method
+		if version.HasFilelistFile(bcp.PBMVersion) {
+			filelistPath := path.Join(bcp.Name, setName, backup.FilelistName)
+			rdr, err := stg.SourceReader(filelistPath)
+			if err != nil {
+				return nil, 0, errors.Wrapf(err, "open filelist %q", filelistPath)
+			}
+			defer rdr.Close()
+
+			filelist, err := backup.ReadFilelist(rdr)
+			rdr.Close()
+			if err != nil {
+				return nil, 0, errors.Wrap(err, "parse filelist")
+			}
+
+			rs.Files = filelist
+		}
+	}
+
+	// Directories only. Incremental $backupCusor returns collections that
+	// were created but haven't ended up in the checkpoint yet in the format
+	// if they don't belong to this backup (see PBM-1063). PBM doesn't copy
+	// such files. But they are already in WT metadata. PSMDB (WT) handles
+	// this by creating such files during the start. But fails to do so if
+	// it runs with `directoryPerDB` option. Namely fails to create a directory
+	// for the collections. So we have to detect and create these directories
+	// during the restore.
+	var dirs []backup.File
+	dirsm := make(map[string]struct{})
+	for f, was := range targetFiles {
+		if !was {
+			dir := path.Dir(f)
+			if _, ok := dirsm[dir]; dir != "." && !ok {
+				dirs = append(dirs, backup.File{
+					Name: f,
+					Off:  -1,
+					Len:  -1,
+					Size: -1,
+				})
+				dirsm[dir] = struct{}{}
+			}
+		}
+	}
+
+	if len(dirs) > 0 {
+		bcpFiles = append(bcpFiles, files{
+			BcpName: bcpDir,
+			Data:    dirs,
+		})
+	}
+
+	return bcpFiles, bcpSizeRS, nil
+}
+
+// Checks if dbpath exists in the file name (affected by PBM-1058) and
+// returns it.
+// We suppose that "journal" will always be present in the backup and it is
+// always in the dbpath root and doesn't contain subdirs, only files. Having
+// a leading `/` indicates that restore was affected by PBM-1058 but only
+// with journal files we may detect the exact prefix.
+func findDBpath(fname string) (bool, string) {
+	if !strings.HasPrefix(fname, "/") {
+		return false, ""
+	}
+
+	is := true
+	d, _ := path.Split(fname)
+	prefix := ""
+	if strings.HasSuffix(d, "/journal/") {
+		prefix = path.Dir(d[0 : len(d)-1])
+	}
+	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+
+	return is, prefix
+}
+
+func getRS(bcp *backup.BackupMeta, rs string) *backup.BackupReplset {
+	for _, r := range bcp.Replsets {
+		if r.Name == rs {
+			return &r
+		}
+	}
 	return nil
-}
-
-// killTmpMongod kills mongod started with startMongo, if it's still running,
-// and waits for it to exit. Its data can't be used afterwards.
-func killTmpMongod(mCfg *mongoCfg) error {
-	if mCfg.tmpMongod == nil {
-		return nil
-	}
-
-	err := mCfg.tmpMongod.Kill()
-	if err != nil && !errors.Is(err, os.ErrProcessDone) {
-		return err
-	}
-
-	select {
-	case <-mCfg.tmpMongodDone:
-		return nil
-	case <-time.After(time.Minute):
-		return errors.New("timeout during waiting for tmp mongod to exit")
-	}
-}
-
-// flush shuts down mongod and removes all data from dbpath.
-// All nodes in the cluster do it in parallel, without waiting for each other.
-func (r *PhysSvc) flush(ctx context.Context, lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg) error {
-	lg.Debug("shutting down server")
-	err := nodeShutdown(ctx, r.nodeConn)
-	if err != nil && isNonRecoverableShutdownErr(err) {
-		return errors.Wrap(err, "shutdown server")
-	}
-
-	lg.Debug("waiting for the node to shutdown")
-	err = waitMgoShutdown(mCfg.dbpath, rCfg.mongodShutdownTimeout)
-	if err != nil {
-		return errors.Wrap(err, "shutdown")
-	}
-
-	// fallback strategy is disabled, just wipe-up everything in dbpath
-	err = removeAll(lg, mCfg.dbpath)
-	if err != nil {
-		return errors.Wrapf(err, "remove db path")
-	}
-
-	return nil
-}
-
-func (r *PhysSvc) authEnabled(ctx context.Context) (bool, error) {
-	var result struct {
-		Parsed struct {
-			Security struct {
-				Authorization   string `bson:"authorization"`
-				KeyFile         string `bson:"keyFile"`
-				ClusterAuthMode string `bson:"clusterAuthMode"`
-			} `bson:"security"`
-		} `bson:"parsed"`
-	}
-	err := r.nodeConn.Database("admin").RunCommand(ctx, bson.D{{"getCmdLineOpts", 1}}).Decode(&result)
-	if err != nil {
-		return false, errors.Wrap(err, "get mongod auth config")
-	}
-
-	sec := result.Parsed.Security
-	return sec.KeyFile != "" || sec.Authorization == "enabled" || sec.ClusterAuthMode != "", nil
 }
 
 // checkShutdownFails returns an error if mongod rejects {shutdown: 1}.
@@ -783,6 +1059,110 @@ func (r *PhysSvc) checkShutdownFails(ctx context.Context) error {
 	return errors.New("shutdown not possible: non-localhost connection with auth disabled")
 }
 
+func (r *PhysSvc) authEnabled(ctx context.Context) (bool, error) {
+	var result struct {
+		Parsed struct {
+			Security struct {
+				Authorization   string `bson:"authorization"`
+				KeyFile         string `bson:"keyFile"`
+				ClusterAuthMode string `bson:"clusterAuthMode"`
+			} `bson:"security"`
+		} `bson:"parsed"`
+	}
+	err := r.nodeConn.Database("admin").RunCommand(ctx, bson.D{{"getCmdLineOpts", 1}}).Decode(&result)
+	if err != nil {
+		return false, errors.Wrap(err, "get mongod auth config")
+	}
+
+	sec := result.Parsed.Security
+	return sec.KeyFile != "" || sec.Authorization == "enabled" || sec.ClusterAuthMode != "", nil
+}
+
+// setTmpConf creates mongod tmp config file for patching data files.
+func (r *PhysSvc) setTmpConf(mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData) error {
+	opts := &topo.MongodOpts{}
+	opts.Storage = *topo.NewMongodOptsStorage()
+	setName := MakeReverseRSMapFunc(rCfg.rsMap)(mCfg.nodeInfo.SetName)
+	if rs := getRS(bData.bcp, setName); rs != nil && rs.MongodOpts != nil {
+		opts.Storage = rs.MongodOpts.Storage
+	}
+
+	opts.Net.BindIP = "localhost"
+	opts.Net.Port = mCfg.tmpPort
+	opts.Storage.DBpath = mCfg.dbpath
+	opts.Security = mCfg.secOpts
+
+	f, err := os.CreateTemp("", "pbmMongdTmpConf")
+	if err != nil {
+		return errors.Wrap(err, "create tmp config")
+	}
+	defer f.Close()
+
+	if err := writeMongodOpts(f, opts); err != nil {
+		_ = os.Remove(f.Name())
+		return err
+	}
+
+	mCfg.tmpConf = f
+	return nil
+}
+
+// writeMongodOpts writes mongod options to the local file in the YAML format.
+func writeMongodOpts(f *os.File, opts *topo.MongodOpts) error {
+	enc := yaml.NewEncoder(f)
+	if err := enc.Encode(opts); err != nil {
+		return errors.Wrap(err, "encode options")
+	}
+	if err := enc.Close(); err != nil {
+		return errors.Wrap(err, "close encoder")
+	}
+	if err := f.Sync(); err != nil {
+		return errors.Wrap(err, "fsync")
+	}
+	return nil
+}
+
+// rmTmpConf removes mongod tmp config file created with setTmpConf.
+func (r *PhysSvc) rmTmpConf(lg *zap.Logger, mCfg *mongoCfg) {
+	if mCfg.tmpConf == nil {
+		return
+	}
+
+	lg.Debug("remove tmp mongod config file")
+	err := os.Remove(mCfg.tmpConf.Name())
+	if err != nil {
+		lg.Error(
+			"remove tmp config",
+			zap.String("tmpConfFileName", mCfg.tmpConf.Name()),
+			zap.Error(err),
+		)
+	}
+}
+
+// flush shuts down mongod and removes all data from dbpath.
+// All nodes in the cluster do it in parallel, without waiting for each other.
+func (r *PhysSvc) flush(ctx context.Context, lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg) error {
+	lg.Debug("shutting down server")
+	err := nodeShutdown(ctx, r.nodeConn)
+	if err != nil && isNonRecoverableShutdownErr(err) {
+		return errors.Wrap(err, "shutdown server")
+	}
+
+	lg.Debug("waiting for the node to shutdown")
+	err = waitMgoShutdown(mCfg.dbpath, rCfg.mongodShutdownTimeout)
+	if err != nil {
+		return errors.Wrap(err, "shutdown")
+	}
+
+	// fallback strategy is disabled, just wipe-up everything in dbpath
+	err = removeAll(lg, mCfg.dbpath)
+	if err != nil {
+		return errors.Wrapf(err, "remove db path")
+	}
+
+	return nil
+}
+
 // nodeShutdown forces mongod to shut down whatever its role is. Zero timeoutSecs
 // means that primary doesn't wait for a secondary to catch up.
 func nodeShutdown(ctx context.Context, m *mongo.Client) error {
@@ -816,131 +1196,6 @@ func isNonRecoverableShutdownErr(err error) bool {
 		}
 	}
 	return false
-}
-
-// waitMgoShutdown waits until mongod releases mongod.lock file within dbpath dir.
-// In case of timeout or unexpected error it'll return error.
-func waitMgoShutdown(dbpath string, timeout time.Duration) error {
-	tk := time.NewTicker(time.Second)
-	defer tk.Stop()
-
-	to := time.After(timeout)
-
-	for {
-		select {
-		case <-tk.C:
-			f, err := os.Stat(path.Join(dbpath, mongofslock))
-			if err != nil {
-				return errors.Wrapf(err, "check for lock file %s", path.Join(dbpath, mongofslock))
-			}
-
-			if f.Size() == 0 {
-				return nil
-			}
-
-		case <-to:
-			return errors.Errorf("timeout (%s) during waiting for lock file %s",
-				timeout,
-				path.Join(dbpath, mongofslock),
-			)
-		}
-	}
-}
-
-// waitMgoFreePort waits for port p to be free.
-// It case of timeout it'll return error.
-func waitMgoFreePort(p int) error {
-	tk := time.NewTicker(time.Second)
-	defer tk.Stop()
-
-	to := time.After(mongodPortTimeout)
-
-	for {
-		select {
-		case <-tk.C:
-			ln, err := net.Listen("tcp", ":"+strconv.Itoa(p))
-			if err == nil {
-				ln.Close()
-				return nil
-			}
-
-		case <-to:
-			return errors.Errorf("timeout during waiting for mongod free port %d", p)
-		}
-	}
-}
-
-// waitToBecomePrimary pause execution until RS member becomes primary node.
-// Error is returned in case of timeout.
-// Unexpected error while getting node info is just logged.
-func (r *PhysSvc) waitToBecomePrimary(ctx context.Context, m *mongo.Client) error {
-	tk := time.NewTicker(time.Second)
-	defer tk.Stop()
-
-	tout := time.NewTimer(2 * time.Minute)
-	defer tout.Stop()
-
-	for {
-		select {
-		case <-tk.C:
-			inf, err := topo.GetNodeInfo(ctx, m)
-			if err != nil {
-				r.lg.Debug(
-					"get node info error while waiting to become primary",
-					zap.Error(err),
-				)
-				continue
-			}
-
-			if inf.IsPrimary {
-				return nil
-			}
-			r.lg.Debug(
-				"node is still not primary, waiting for another cycle",
-				zap.String("node", inf.Me),
-			)
-
-		case <-tout.C:
-			return errors.New("timeout while waiting the node to become primary")
-
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-}
-
-// todo: reimplement this
-func (r *PhysSvc) getTSFromSyncFile(path string) (bson.Timestamp, error) {
-	// res, err := r.stg.SourceReader(path + "." + string(defs.StatusExtTS))
-	// if err != nil {
-	// 	return bson.Timestamp{}, errors.Wrap(err, "get timestamp")
-	// }
-	// b, err := io.ReadAll(res)
-	// if err != nil {
-	// 	return bson.Timestamp{}, errors.Wrap(err, "read timestamp")
-	// }
-	// tsb := bytes.Split(b, []byte(":"))
-	// if len(tsb) != 2 {
-	// 	return bson.Timestamp{}, errors.Errorf("wrong file format: %s", tsb)
-	// }
-	// tsparts := bytes.Split(tsb[1], []byte(","))
-	// if len(tsparts) != 2 {
-	// 	return bson.Timestamp{}, errors.Errorf("wrong timestamp format: %s", tsparts)
-	// }
-	// ctsT, err := strconv.Atoi(string(tsparts[0]))
-	// if err != nil {
-	// 	return bson.Timestamp{}, errors.Wrap(err, "parse ts.T")
-	// }
-	// ctsI, err := strconv.Atoi(string(tsparts[1]))
-	// if err != nil {
-	// 	return bson.Timestamp{}, errors.Wrap(err, "parse ts.I")
-	// }
-	//
-	// return bson.Timestamp{
-	// 	T: uint32(ctsT),
-	// 	I: uint32(ctsI),
-	// }, nil
-	return bson.Timestamp{}, nil
 }
 
 // restoreData copies the backup into the flushed dbpath and patches system data.
@@ -1003,64 +1258,6 @@ func (r *PhysSvc) patchSysData(
 	}
 
 	return nil
-}
-
-var rmFromDatadir = map[string]struct{}{
-	"WiredTiger.lock":    {},
-	"WiredTiger.turtle":  {},
-	"WiredTiger.wt":      {},
-	"mongod.lock":        {},
-	"ongoingBackup.lock": {},
-}
-
-// removes obsolete files from the datadir
-func (r *PhysSvc) cleanupDatadir(lg *zap.Logger, mCfg *mongoCfg, bData *bcpData, bcpFiles []backup.File) error {
-	var rm func(f string) bool
-
-	needFiles := bcpFiles
-	if needFiles == nil && bData.bcp != nil {
-		rs := getRS(bData.bcp, mCfg.nodeInfo.SetName)
-		if rs != nil {
-			needFiles = rs.Files
-		}
-	}
-
-	if needFiles != nil {
-		m := make(map[string]struct{})
-		for _, f := range needFiles {
-			m[f.Name] = struct{}{}
-		}
-		rm = func(f string) bool {
-			_, ok := m[f]
-			return !ok
-		}
-	} else {
-		rm = func(f string) bool {
-			_, ok := rmFromDatadir[f]
-			return ok
-		}
-	}
-
-	dbpath := path.Clean(mCfg.dbpath) + "/"
-	return filepath.Walk(dbpath, func(p string, info os.FileInfo, err error) error {
-		if err != nil {
-			return errors.Wrap(err, "walking the path")
-		}
-		if info.IsDir() || !rm(strings.TrimPrefix(p, dbpath)) {
-			return nil
-		}
-
-		lg.Debug("remove file during cleanup", zap.String("file-name", p))
-		err = os.Remove(p)
-		if err != nil {
-			lg.Error(
-				"datadir cleanup: remove file",
-				zap.String("file-name", p),
-				zap.Error(err),
-			)
-		}
-		return nil
-	})
 }
 
 // copyFileJob is all copy operations targeting one destination file, in the
@@ -1257,43 +1454,6 @@ func (r *PhysSvc) copyFile(
 	return nil
 }
 
-func (r *PhysSvc) getLasOpTime(lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg) (bson.Timestamp, error) {
-	err := r.startMongo(mCfg, rCfg, "--dbpath", mCfg.dbpath,
-		"--setParameter", "disableLogicalSessionCacheRefresh=true")
-	if err != nil {
-		return bson.Timestamp{}, errors.Wrap(err, "start mongo")
-	}
-
-	c, err := tryConn(mCfg.tmpPort, path.Join(mCfg.dbpath, internalMongodLog))
-	if err != nil {
-		return bson.Timestamp{}, errors.Wrap(err, "connect to mongo")
-	}
-
-	ctx := context.TODO()
-
-	res := c.Database("local").Collection("oplog.rs").FindOne(
-		ctx,
-		bson.M{},
-		options.FindOne().SetSort(bson.D{{"ts", -1}}),
-	)
-	if res.Err() != nil {
-		return bson.Timestamp{}, errors.Wrap(res.Err(), "get oplog entry")
-	}
-	rb, err := res.Raw()
-	if err != nil {
-		return bson.Timestamp{}, errors.Wrap(err, "decode oplog entry")
-	}
-	ts := bson.Timestamp{}
-	var ok bool
-	ts.T, ts.I, ok = rb.Lookup("ts").TimestampOK()
-	if !ok {
-		return ts, errors.Errorf("get the timestamp of record %v", rb)
-	}
-
-	err = r.shutdown(lg, mCfg, rCfg, c)
-	return ts, err
-}
-
 func (r *PhysSvc) prepareData(lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData) error {
 	err := r.startMongo(mCfg, rCfg, "--dbpath", mCfg.dbpath,
 		"--setParameter", "disableLogicalSessionCacheRefresh=true")
@@ -1347,45 +1507,6 @@ func (r *PhysSvc) prepareData(lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg, 
 	}
 
 	return r.shutdown(lg, mCfg, rCfg, c)
-}
-
-func (r *PhysSvc) shutdown(lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg, c *mongo.Client) error {
-	timeout := rCfg.mongodShutdownTimeout
-	err := shutdownImpl(c, mCfg.dbpath, false, mCfg.tmpPort, timeout)
-	if err != nil {
-		if strings.Contains(err.Error(), "ConflictingOperationInProgress") {
-			lg.Warn(
-				"try force shutdown",
-				zap.NamedError("reason", err),
-			)
-			err = shutdownImpl(c, mCfg.dbpath, true, mCfg.tmpPort, timeout)
-			return errors.Wrap(err, "force shutdown mongo")
-		}
-
-		return errors.Wrap(err, "shutdown mongo") // unexpected
-	}
-
-	return nil
-}
-
-func shutdownImpl(c *mongo.Client, dbpath string, force bool, port int, timeout time.Duration) error {
-	res := c.Database("admin").RunCommand(context.TODO(),
-		bson.D{{"shutdown", 1}, {"force", force}})
-	err := res.Err()
-	if err != nil && !strings.Contains(err.Error(), "connection closed unexpectedly by the other side") {
-		return errors.Wrapf(err, "run shutdown (force: %v)", force)
-	}
-
-	err = waitMgoShutdown(dbpath, timeout)
-	if err != nil {
-		return errors.Wrap(err, "wait mongod shutdown")
-	}
-	err = waitMgoFreePort(port)
-	if err != nil {
-		return errors.Wrap(err, "wait mongod free port")
-	}
-
-	return nil
 }
 
 func (r *PhysSvc) recoverStandaloneFromOplog(lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg) error {
@@ -1560,6 +1681,51 @@ func (r *PhysSvc) getShardMapping(mCfg *mongoCfg, rCfg *restoreCfg, bcp *backup.
 	return rv
 }
 
+func (r *PhysSvc) startMongo(mCfg *mongoCfg, rCfg *restoreCfg, opts ...string) error {
+	// PBM-1779: disable TTL Monitor during restore (all mongod restarts)
+	opts = append(opts, []string{"--setParameter", "ttlMonitorEnabled=false"}...)
+
+	if mCfg.tmpConf == nil {
+		return errors.New("tmp mongod config is not set")
+	}
+	opts = append(opts, []string{"-f", mCfg.tmpConf.Name()}...)
+	opts = append(opts, []string{"--logpath", path.Join(mCfg.dbpath, internalMongodLog)}...)
+
+	errBuf := &bytes.Buffer{}
+	cmd := exec.Command(rCfg.mongod, opts...)
+
+	cmd.Stderr = errBuf
+	err := cmd.Start()
+	if err != nil {
+		return err
+	}
+
+	done := make(chan struct{})
+	mCfg.tmpMongod, mCfg.tmpMongodDone = cmd.Process, done
+
+	// release process resources
+	go func() {
+		err := cmd.Wait()
+		close(done)
+		if err != nil {
+			slog.Printf("mongod process: %v, %s", err, errBuf)
+			mlog := path.Join(mCfg.dbpath, internalMongodLog)
+			f, err := os.Open(mlog)
+			if err != nil {
+				slog.Printf("open mongod log %s: %v", mlog, err)
+				return
+			}
+			buf, err := io.ReadAll(f)
+			if err != nil {
+				slog.Printf("read mongod log %s: %v", mlog, err)
+				return
+			}
+			slog.Printf("mongod log:\n%s", buf)
+		}
+	}()
+	return nil
+}
+
 // Tries to connect to mongo n times, timeout is applied for each try.
 // If a try is unsuccessful, it will check the mongo logs and retry if
 // there are no errors or fatals.
@@ -1610,510 +1776,133 @@ func tryConn(port int, logpath string) (*mongo.Client, error) {
 	return nil, errors.Errorf("failed to  connect after %d tries: %v", tryConnCount, err)
 }
 
-func (r *PhysSvc) startMongo(mCfg *mongoCfg, rCfg *restoreCfg, opts ...string) error {
-	// PBM-1779: disable TTL Monitor during restore (all mongod restarts)
-	opts = append(opts, []string{"--setParameter", "ttlMonitorEnabled=false"}...)
-
-	if mCfg.tmpConf == nil {
-		return errors.New("tmp mongod config is not set")
-	}
-	opts = append(opts, []string{"-f", mCfg.tmpConf.Name()}...)
-	opts = append(opts, []string{"--logpath", path.Join(mCfg.dbpath, internalMongodLog)}...)
-
-	errBuf := &bytes.Buffer{}
-	cmd := exec.Command(rCfg.mongod, opts...)
-
-	cmd.Stderr = errBuf
-	err := cmd.Start()
+func (r *PhysSvc) shutdown(lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg, c *mongo.Client) error {
+	timeout := rCfg.mongodShutdownTimeout
+	err := shutdownImpl(c, mCfg.dbpath, false, mCfg.tmpPort, timeout)
 	if err != nil {
-		return err
+		if strings.Contains(err.Error(), "ConflictingOperationInProgress") {
+			lg.Warn(
+				"try force shutdown",
+				zap.NamedError("reason", err),
+			)
+			err = shutdownImpl(c, mCfg.dbpath, true, mCfg.tmpPort, timeout)
+			return errors.Wrap(err, "force shutdown mongo")
+		}
+
+		return errors.Wrap(err, "shutdown mongo") // unexpected
 	}
 
-	done := make(chan struct{})
-	mCfg.tmpMongod, mCfg.tmpMongodDone = cmd.Process, done
-
-	// release process resources
-	go func() {
-		err := cmd.Wait()
-		close(done)
-		if err != nil {
-			slog.Printf("mongod process: %v, %s", err, errBuf)
-			mlog := path.Join(mCfg.dbpath, internalMongodLog)
-			f, err := os.Open(mlog)
-			if err != nil {
-				slog.Printf("open mongod log %s: %v", mlog, err)
-				return
-			}
-			buf, err := io.ReadAll(f)
-			if err != nil {
-				slog.Printf("read mongod log %s: %v", mlog, err)
-				return
-			}
-			slog.Printf("mongod log:\n%s", buf)
-		}
-	}()
 	return nil
 }
 
-// setTmpConf creates mongod tmp config file for patching data files.
-func (r *PhysSvc) setTmpConf(mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData) error {
-	opts := &topo.MongodOpts{}
-	opts.Storage = *topo.NewMongodOptsStorage()
-	setName := MakeReverseRSMapFunc(rCfg.rsMap)(mCfg.nodeInfo.SetName)
-	if rs := getRS(bData.bcp, setName); rs != nil && rs.MongodOpts != nil {
-		opts.Storage = rs.MongodOpts.Storage
+func shutdownImpl(c *mongo.Client, dbpath string, force bool, port int, timeout time.Duration) error {
+	res := c.Database("admin").RunCommand(context.TODO(),
+		bson.D{{"shutdown", 1}, {"force", force}})
+	err := res.Err()
+	if err != nil && !strings.Contains(err.Error(), "connection closed unexpectedly by the other side") {
+		return errors.Wrapf(err, "run shutdown (force: %v)", force)
 	}
 
-	opts.Net.BindIP = "localhost"
-	opts.Net.Port = mCfg.tmpPort
-	opts.Storage.DBpath = mCfg.dbpath
-	opts.Security = mCfg.secOpts
-
-	f, err := os.CreateTemp("", "pbmMongdTmpConf")
+	err = waitMgoShutdown(dbpath, timeout)
 	if err != nil {
-		return errors.Wrap(err, "create tmp config")
+		return errors.Wrap(err, "wait mongod shutdown")
 	}
-	defer f.Close()
-
-	if err := writeMongodOpts(f, opts); err != nil {
-		_ = os.Remove(f.Name())
-		return err
+	err = waitMgoFreePort(port)
+	if err != nil {
+		return errors.Wrap(err, "wait mongod free port")
 	}
 
-	mCfg.tmpConf = f
 	return nil
 }
 
-// writeMongodOpts writes mongod options to the local file in the YAML format.
-func writeMongodOpts(f *os.File, opts *topo.MongodOpts) error {
-	enc := yaml.NewEncoder(f)
-	if err := enc.Encode(opts); err != nil {
-		return errors.Wrap(err, "encode options")
-	}
-	if err := enc.Close(); err != nil {
-		return errors.Wrap(err, "close encoder")
-	}
-	if err := f.Sync(); err != nil {
-		return errors.Wrap(err, "fsync")
-	}
-	return nil
-}
+// waitMgoShutdown waits until mongod releases mongod.lock file within dbpath dir.
+// In case of timeout or unexpected error it'll return error.
+func waitMgoShutdown(dbpath string, timeout time.Duration) error {
+	tk := time.NewTicker(time.Second)
+	defer tk.Stop()
 
-// rmTmpConf removes mongod tmp config file created with setTmpConf.
-func (r *PhysSvc) rmTmpConf(lg *zap.Logger, mCfg *mongoCfg) {
-	if mCfg.tmpConf == nil {
-		return
-	}
-
-	lg.Debug("remove tmp mongod config file")
-	err := os.Remove(mCfg.tmpConf.Name())
-	if err != nil {
-		lg.Error(
-			"remove tmp config",
-			zap.String("tmpConfFileName", mCfg.tmpConf.Name()),
-			zap.Error(err),
-		)
-	}
-}
-
-// resolveBcpFiles returns the replset files that have to be copied to the target
-// during the restore.
-// For non-incremental backups it's just the content of backups files (data) and
-// journals. For the incrementals, it will gather files from preceding backups
-// traveling back in time from the target backup up to the closest base.
-// `Off == -1 && Len == -1` means the file remains unchanged since the last
-// backup and there is no data in this backup. We need such info in
-// the target backup to know which files from preceding backups should be
-// restored. Only files listed in the target backup will be restored.
-//
-// The restore should be done in reverse order. Applying files (diffs)
-// starting from the base and moving forward in time up to the target backup.
-//
-// Additionally total uncompressed backup size for RS is callculated
-// in this method.
-func (r *PhysSvc) resolveBcpFiles(
-	ctx context.Context,
-	lg *zap.Logger,
-	stg storage.Storage,
-	mCfg *mongoCfg,
-	rCfg *restoreCfg,
-	bcp *backup.BackupMeta,
-) ([]files, int64, error) {
-	setName := MakeReverseRSMapFunc(rCfg.rsMap)(mCfg.nodeInfo.SetName)
-	rs := getRS(bcp, setName)
-	if rs == nil {
-		return nil, 0, errors.Errorf("no data in the backup for the replica set %s", setName)
-	}
-
-	if version.HasFilelistFile(bcp.PBMVersion) {
-		filelistPath := path.Join(bcp.Name, setName, backup.FilelistName)
-		rdr, err := stg.SourceReader(filelistPath)
-		if err != nil {
-			return nil, 0, errors.Wrapf(err, "open filelist %q", filelistPath)
-		}
-		defer rdr.Close()
-
-		filelist, err := backup.ReadFilelist(rdr)
-		rdr.Close()
-		if err != nil {
-			return nil, 0, errors.Wrap(err, "parse filelist")
-		}
-
-		rs.Files = filelist
-	}
-
-	targetFiles := make(map[string]bool)
-	for _, f := range append(rs.Files, rs.Journal...) {
-		targetFiles[f.Name] = false
-	}
-
-	var bcpFiles []files
-	bcpSizeRS := rs.SizeUncompressed
+	to := time.After(timeout)
 
 	for {
-		data := files{
-			BcpName: bcp.Name,
-			Cmpr:    bcp.Compression,
-			Data:    []backup.File{},
-		}
-		// todo: can be removed or at least refactored
-		// PBM-1058
-		var is1058 bool
-		for _, f := range append(rs.Files, rs.Journal...) {
-			if _, ok := targetFiles[f.Name]; ok && f.Off >= 0 && f.Len >= 0 {
-				data.Data = append(data.Data, f)
-				targetFiles[f.Name] = true
-
-				if data.dbpath == "" {
-					is1058, data.dbpath = findDBpath(f.Name)
-				}
+		select {
+		case <-tk.C:
+			f, err := os.Stat(path.Join(dbpath, mongofslock))
+			if err != nil {
+				return errors.Wrapf(err, "check for lock file %s", path.Join(dbpath, mongofslock))
 			}
-		}
-		if is1058 {
-			lg.Debug(
-				"issue PBM-1058 detected in backup",
-				zap.String("backupName", bcp.Name),
-				zap.String("dbpath", data.dbpath),
+
+			if f.Size() == 0 {
+				return nil
+			}
+
+		case <-to:
+			return errors.Errorf("timeout (%s) during waiting for lock file %s",
+				timeout,
+				path.Join(dbpath, mongofslock),
 			)
 		}
-
-		bcpFiles = append(bcpFiles, data)
-
-		if bcp.SrcBackup == "" {
-			// if base backup doesn't have size, we cannot calculate total size
-			if rs.SizeUncompressed == 0 {
-				bcpSizeRS = 0 // zero is used as the flag
-			}
-			break
-		}
-
-		lg.Debug(
-			"get source backup",
-			zap.String("sourceBackup", bcp.SrcBackup),
-		)
-		var err error
-		bcp, err = r.bcpRepo.Get(ctx, bcp.SrcBackup)
-		if err != nil {
-			return nil, 0, errors.Wrapf(err, "get source backup")
-		}
-		rs = getRS(bcp, setName)
-		if rs == nil {
-			return nil, 0, errors.Errorf("no data in the source backup %s for the replica set %s", bcp.Name, setName)
-		}
-		bcpSizeRS += rs.SizeUncompressed
-
-		// todo: remove file list check, and extract this into method
-		if version.HasFilelistFile(bcp.PBMVersion) {
-			filelistPath := path.Join(bcp.Name, setName, backup.FilelistName)
-			rdr, err := stg.SourceReader(filelistPath)
-			if err != nil {
-				return nil, 0, errors.Wrapf(err, "open filelist %q", filelistPath)
-			}
-			defer rdr.Close()
-
-			filelist, err := backup.ReadFilelist(rdr)
-			rdr.Close()
-			if err != nil {
-				return nil, 0, errors.Wrap(err, "parse filelist")
-			}
-
-			rs.Files = filelist
-		}
 	}
-
-	// Directories only. Incremental $backupCusor returns collections that
-	// were created but haven't ended up in the checkpoint yet in the format
-	// if they don't belong to this backup (see PBM-1063). PBM doesn't copy
-	// such files. But they are already in WT metadata. PSMDB (WT) handles
-	// this by creating such files during the start. But fails to do so if
-	// it runs with `directoryPerDB` option. Namely fails to create a directory
-	// for the collections. So we have to detect and create these directories
-	// during the restore.
-	var dirs []backup.File
-	dirsm := make(map[string]struct{})
-	for f, was := range targetFiles {
-		if !was {
-			dir := path.Dir(f)
-			if _, ok := dirsm[dir]; dir != "." && !ok {
-				dirs = append(dirs, backup.File{
-					Name: f,
-					Off:  -1,
-					Len:  -1,
-					Size: -1,
-				})
-				dirsm[dir] = struct{}{}
-			}
-		}
-	}
-
-	if len(dirs) > 0 {
-		bcpFiles = append(bcpFiles, files{
-			BcpName: bcpDir,
-			Data:    dirs,
-		})
-	}
-
-	return bcpFiles, bcpSizeRS, nil
 }
 
-// Checks if dbpath exists in the file name (affected by PBM-1058) and
-// returns it.
-// We suppose that "journal" will always be present in the backup and it is
-// always in the dbpath root and doesn't contain subdirs, only files. Having
-// a leading `/` indicates that restore was affected by PBM-1058 but only
-// with journal files we may detect the exact prefix.
-func findDBpath(fname string) (bool, string) {
-	if !strings.HasPrefix(fname, "/") {
-		return false, ""
-	}
+// waitMgoFreePort waits for port p to be free.
+// It case of timeout it'll return error.
+func waitMgoFreePort(p int) error {
+	tk := time.NewTicker(time.Second)
+	defer tk.Stop()
 
-	is := true
-	d, _ := path.Split(fname)
-	prefix := ""
-	if strings.HasSuffix(d, "/journal/") {
-		prefix = path.Dir(d[0 : len(d)-1])
-	}
-	if prefix != "" && !strings.HasSuffix(prefix, "/") {
-		prefix += "/"
-	}
+	to := time.After(mongodPortTimeout)
 
-	return is, prefix
-}
+	for {
+		select {
+		case <-tk.C:
+			ln, err := net.Listen("tcp", ":"+strconv.Itoa(p))
+			if err == nil {
+				ln.Close()
+				return nil
+			}
 
-func getRS(bcp *backup.BackupMeta, rs string) *backup.BackupReplset {
-	for _, r := range bcp.Replsets {
-		if r.Name == rs {
-			return &r
+		case <-to:
+			return errors.Errorf("timeout during waiting for mongod free port %d", p)
 		}
 	}
-	return nil
 }
 
-// checkBackup verifies, by its metadata only, that the backup can be restored.
-func checkBackup(bcp *backup.BackupMeta) error {
-	if bcp.Type != defs.PhysicalBackup && bcp.Type != defs.IncrementalBackup {
-		return errors.Errorf("backup type %s is not supported by physical restore", bcp.Type)
+// doFullCleanup is node's cleanup strategy for deleting the whole dbpath.
+func (r *PhysSvc) doFullCleanup(lg *zap.Logger, mCfg *mongoCfg) error {
+	lg.Warn("apply full cleanup strategy")
+	// mongod must not write into dbpath while it's being removed
+	if err := killTmpMongod(mCfg); err != nil {
+		return errors.Wrap(err, "kill tmp mongod")
 	}
 
-	if bcp.Status != backup.StatusDone {
-		return errors.Errorf("backup wasn't successful: status: %s, error: %s", bcp.Status, bcp.Error)
-	}
-
-	if !version.CompatibleWith(bcp.PBMVersion, version.BreakingChangesMap[bcp.Type]) {
-		return errors.Errorf("backup version (v%s) is not compatible with PBM v%s",
-			bcp.PBMVersion, version.Current().Version)
+	err := removeAll(lg, mCfg.dbpath, getInternalLogFileSkipRule())
+	if err != nil {
+		return errors.Wrapf(err, "flush dbpath %s", mCfg.dbpath)
 	}
 
 	return nil
 }
 
-// checkReplsets verifies that the backup and the cluster have the same replica sets.
-func checkReplsets(bcp *backup.BackupMeta, members []status.AgentInfo, rsMap map[string]string) error {
-	mapRevRS := MakeReverseRSMapFunc(rsMap)
-	cluster := make(map[string]bool) // names as they are in the backup
-	var notInBackup []string
-	for _, m := range members {
-		setName := m.MongoInfo.SetName
-		if setName == "" || cluster[mapRevRS(setName)] {
-			continue
-		}
-		cluster[mapRevRS(setName)] = true
-		if getRS(bcp, mapRevRS(setName)) == nil {
-			notInBackup = append(notInBackup, setName)
-		}
-	}
-	if len(notInBackup) > 0 {
-		slices.Sort(notInBackup)
-		return errors.Errorf("no data in the backup for the replica sets: %s", strings.Join(notInBackup, ", "))
+// killTmpMongod kills mongod started with startMongo, if it's still running,
+// and waits for it to exit. Its data can't be used afterwards.
+func killTmpMongod(mCfg *mongoCfg) error {
+	if mCfg.tmpMongod == nil {
+		return nil
 	}
 
-	var notInCluster []string
-	for _, rs := range bcp.Replsets {
-		if !cluster[rs.Name] {
-			notInCluster = append(notInCluster, rs.Name)
-		}
-	}
-	if len(notInCluster) > 0 {
-		slices.Sort(notInCluster)
-		return errors.Errorf("replica sets from the backup are not in the cluster: %s", strings.Join(notInCluster, ", "))
+	err := mCfg.tmpMongod.Kill()
+	if err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return err
 	}
 
-	return nil
+	select {
+	case <-mCfg.tmpMongodDone:
+		return nil
+	case <-time.After(time.Minute):
+		return errors.New("timeout during waiting for tmp mongod to exit")
+	}
 }
 
-func (r *PhysSvc) prepareBackup(
-	ctx context.Context,
-	lg *zap.Logger,
-	stg storage.Storage,
-	mCfg *mongoCfg,
-	rCfg *restoreCfg,
-	backupName string,
-) (*bcpData, error) {
-	bcp, err := r.bcpRepo.Get(ctx, backupName)
-	if err != nil {
-		return nil, errors.Wrap(err, "get backup metadata")
-	}
-
-	if err := checkBackup(bcp); err != nil {
-		return nil, err
-	}
-
-	// todo: use status svc
-	mgoV, err := version.GetMongoVersion(ctx, r.nodeConn)
-	if err != nil {
-		return nil, errors.Wrap(err, "define mongo version")
-	}
-	if len(mgoV.Version) < 1 {
-		return nil, errors.New("define mongo version: empty version")
-	}
-
-	if semver.Compare(majmin(bcp.MongoVersion), majmin(mgoV.VersionString)) != 0 {
-		return nil, errors.Errorf("backup's Mongo version (%s) is not compatible with Mongo %s",
-			bcp.MongoVersion, mgoV.VersionString)
-	}
-
-	mv, err := r.checkMongod(rCfg, bcp.MongoVersion)
-	if err != nil {
-		return nil, errors.Wrap(err, "check mongod binary")
-	}
-	lg.Debug("mongod binary info and backup version",
-		zap.String("mongodBin", rCfg.mongod),
-		zap.String("mongodBinVer", mv),
-		zap.String("mongodBackupVer", bcp.MongoVersion),
-		zap.String("mongodNodeVer", mgoV.String()),
-	)
-
-	bcpFiles, bcpSizeRS, err := r.resolveBcpFiles(ctx, lg, stg, mCfg, rCfg, bcp)
-	if err != nil {
-		return nil, errors.Wrap(err, "get data for restore")
-	}
-
-	// todo: not necessary probably
-	s, err := topo.ClusterMembers(ctx, r.leadConn.MongoClient())
-	if err != nil {
-		return nil, errors.Wrap(err, "get cluster members")
-	}
-
-	// todo: write this validation simpler
-	mapRevRS := MakeReverseRSMapFunc(rCfg.rsMap)
-	fl := make(map[string]topo.Shard, len(s))
-	for _, rs := range s {
-		fl[mapRevRS(rs.RS)] = rs
-	}
-
-	var nors []string
-	for _, sh := range bcp.Replsets {
-		if _, ok := fl[sh.Name]; !ok {
-			nors = append(nors, sh.Name)
-		}
-	}
-	if len(nors) > 0 {
-		return nil, errors.Errorf("extra/unknown replica set found in the backup: %s", strings.Join(nors, ","))
-	}
-
-	return &bcpData{
-		bcp:       bcp,
-		files:     bcpFiles,
-		bcpSizeRS: bcpSizeRS,
-		restoreTS: bcp.LastWriteTS,
-	}, nil
-}
-
-// ensure mongod for internal restarts is available and matches
-// the backup's version
-//
-//nolint:nonamedreturns
-func (r *PhysSvc) checkMongod(rCfg *restoreCfg, needVersion string) (version string, err error) {
-	cmd := exec.Command(rCfg.mongod, "--version")
-
-	stderr := &bytes.Buffer{}
-	stdout := &bytes.Buffer{}
-
-	cmd.Stderr = stderr
-	cmd.Stdout = stdout
-
-	err = cmd.Run()
-	if err != nil {
-		return "", errors.Errorf("run: %v. stderr: %s", err, stderr)
-	}
-
-	_, v, ok := strings.Cut(strings.Split(stdout.String(), "\n")[0], "db version ")
-	if !ok {
-		return "", errors.Errorf("parse version from output %s", stdout.String())
-	}
-
-	if semver.Compare(majmin(needVersion), majmin(v)) != 0 {
-		return "", errors.Errorf("backup's Mongo version (%s) is not compatible with mongod %s", needVersion, v)
-	}
-
-	return v, nil
-}
-
-func GetMongodConfig(mongodCfg string) (*topo.MongodOpts, error) {
-	mOpts := &topo.MongodOpts{}
-	buf, err := os.ReadFile(mongodCfg)
-	if err != nil {
-		return nil, errors.Wrap(err, "unable to read mongod config file")
-	}
-	err = yaml.UnmarshalStrict(buf, mOpts)
-	if err != nil {
-		return nil, errors.Wrap(err, "unable to unmarshal mongod config file")
-	}
-	return mOpts, nil
-}
-
-// todo: convert to method
-// moveAll moves fromDir content (files and dirs) to toDir content.
-// It ignores all files/dirs specified within toIgnore slice.
-func moveAll(lg *zap.Logger, fromDir, toDir string, toIgnore []string) error {
-	d, err := os.Open(fromDir)
-	if err != nil {
-		return errors.Wrap(err, "open dir")
-	}
-	defer d.Close()
-
-	names, err := d.Readdirnames(-1)
-	if err != nil {
-		return errors.Wrap(err, "read file names")
-	}
-	for _, n := range names {
-		if slices.Contains(toIgnore, n) {
-			continue
-		}
-		err = os.Rename(filepath.Join(fromDir, n), filepath.Join(toDir, n))
-		if err != nil {
-			return errors.Wrapf(err, "move %s", n)
-		}
-		lg.Debug(
-			"move to directory",
-			zap.String("targetDir", toDir),
-			zap.String("sourceName", n),
-		)
-	}
-	return nil
-}
-
-// todo: convert to method
 // removeAll removes all files and directories from specified dir.
 // It ignores files selected with filesSkipRules parameter.
 func removeAll(lg *zap.Logger, dir string, fileSkipRules ...fileSkipRule) error {
@@ -2137,37 +1926,6 @@ func removeAll(lg *zap.Logger, dir string, fileSkipRules ...fileSkipRule) error 
 		}
 		lg.Debug("remove path", zap.String("file", filepath.Join(dir, n)))
 	}
-	return nil
-}
-
-// todo: convert to method
-// removeInternalMongoLogs removes internal mongod logs from directory.
-// It'll remove everything that starts with 'pbm.restore.log'
-func removeInternalMongoLogs(lg *zap.Logger, dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return errors.Wrap(err, "open dir")
-	}
-	defer d.Close()
-
-	names, err := d.Readdirnames(-1)
-	if err != nil {
-		return errors.Wrap(err, "read file names")
-	}
-	for _, n := range names {
-		if isInternalMongoLog(n) {
-			err = os.RemoveAll(filepath.Join(dir, n))
-			if err != nil {
-				return errors.Wrapf(err, "remove '%s", n)
-			}
-
-			lg.Debug(
-				"remove internal log file",
-				zap.String("logName", filepath.Join(dir, n)),
-			)
-		}
-	}
-
 	return nil
 }
 
@@ -2195,16 +1953,4 @@ func getInternalLogFileSkipRule() fileSkipRule {
 	return func(f string) bool {
 		return isInternalMongoLog(f)
 	}
-}
-
-func majmin(v string) string {
-	if len(v) == 0 {
-		return v
-	}
-
-	if v[0] != 'v' {
-		v = "v" + v
-	}
-
-	return semver.MajorMinor(v)
 }
