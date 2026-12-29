@@ -75,6 +75,10 @@ const (
 	tryConnTimeout    = 5 * time.Minute
 	mongodPortTimeout = 5 * time.Minute
 
+	// setErrTimeout is for saving the error status, which is done even if
+	// the restore is canceled.
+	setErrTimeout = 10 * time.Second
+
 	internalMongodLog = "pbm.restore.log"
 )
 
@@ -362,10 +366,7 @@ func (r *PhysSvc) Run(
 
 	defer func() {
 		if err != nil && isLeader {
-			derr := r.repo.SetError(context.Background(), name, err)
-			if derr != nil {
-				lg.Error("set cluster error status", zap.Error(derr))
-			}
+			r.saveClusterError(lg, name, err)
 		}
 	}()
 
@@ -390,10 +391,7 @@ func (r *PhysSvc) Run(
 	}
 	defer func() {
 		if err != nil {
-			derr := r.repo.SetRSError(context.Background(), name, agent.MongoInfo.SetName, err)
-			if derr != nil {
-				lg.Error("set RS error status", zap.Error(derr))
-			}
+			r.saveRSError(lg, name, agent.MongoInfo.SetName, err)
 		}
 	}()
 
@@ -415,16 +413,7 @@ func (r *PhysSvc) Run(
 	}
 	defer func() {
 		if err != nil {
-			derr := r.repo.SetNodeError(
-				context.Background(),
-				name,
-				agent.MongoInfo.SetName,
-				agent.MongoInfo.Me,
-				err,
-			)
-			if derr != nil {
-				lg.Error("set RS error status", zap.Error(derr))
-			}
+			r.saveNodeError(lg, name, agent.MongoInfo.SetName, agent.MongoInfo.Me, err)
 		}
 	}()
 
@@ -492,7 +481,7 @@ func (r *PhysSvc) Run(
 	//
 	// Should not be set before `r.flush()` as `flush` cleans the dbPath on its
 	// own (which sets the no-return point).
-	if err = r.restoreData(lg, stg, mCfg, rCfg, bData); err != nil {
+	if err = r.restoreData(ctx, lg, stg, mCfg, rCfg, bData); err != nil {
 		return err
 	}
 	lg.Info("restore on node succeed")
@@ -531,6 +520,36 @@ func (r *PhysSvc) Run(
 		zap.Duration("duration", finishTime.Sub(startTime)))
 
 	return nil
+}
+
+// saveClusterError saves the error status of the whole restore.
+func (r *PhysSvc) saveClusterError(lg *zap.Logger, name string, cause error) {
+	ctx, cancel := context.WithTimeout(context.Background(), setErrTimeout)
+	defer cancel()
+
+	if err := r.repo.SetError(ctx, name, cause); err != nil {
+		lg.Error("set cluster error status", zap.Error(err))
+	}
+}
+
+// saveRSError saves the error status of the replica set.
+func (r *PhysSvc) saveRSError(lg *zap.Logger, name, rsName string, cause error) {
+	ctx, cancel := context.WithTimeout(context.Background(), setErrTimeout)
+	defer cancel()
+
+	if err := r.repo.SetRSError(ctx, name, rsName, cause); err != nil {
+		lg.Error("set RS error status", zap.Error(err))
+	}
+}
+
+// saveNodeError saves the error status of the node.
+func (r *PhysSvc) saveNodeError(lg *zap.Logger, name, rsName, nodeName string, cause error) {
+	ctx, cancel := context.WithTimeout(context.Background(), setErrTimeout)
+	defer cancel()
+
+	if err := r.repo.SetNodeError(ctx, name, rsName, nodeName, cause); err != nil {
+		lg.Error("set node error status", zap.Error(err))
+	}
 }
 
 func (s *PhysSvc) initMeta(
@@ -939,7 +958,7 @@ func (r *PhysSvc) resolveBcpFiles(
 		}
 		bcpSizeRS += rs.SizeUncompressed
 
-		// todo: remove file list check, and extract this into method
+		// todo: remove file list check
 		if version.HasFilelistFile(bcp.PBMVersion) {
 			filelistPath := path.Join(bcp.Name, setName, backup.FilelistName)
 			rdr, err := stg.SourceReader(filelistPath)
@@ -1203,6 +1222,7 @@ func isNonRecoverableShutdownErr(err error) bool {
 //
 //nolint:nonamedreturns
 func (r *PhysSvc) restoreData(
+	ctx context.Context,
 	lg *zap.Logger,
 	stg storage.Storage,
 	mCfg *mongoCfg,
@@ -1218,18 +1238,19 @@ func (r *PhysSvc) restoreData(
 	}()
 
 	lg.Info("copying backup data")
-	err = r.copyFiles(lg, stg, mCfg, rCfg, bData) //todo: see about download stats
+	err = r.copyFiles(ctx, lg, stg, mCfg, rCfg, bData)
 	if err != nil {
 		return errors.Wrap(err, "copy files")
 	}
 
 	pitr := bson.Timestamp{}
-	return r.patchSysData(lg, mCfg, rCfg, bData, pitr, nil)
+	return r.patchSysData(ctx, lg, mCfg, rCfg, bData, pitr, nil)
 }
 
 // patchSysData performs system files/collections related patching data files.
 // It uses a few mongod restarts during that process.
 func (r *PhysSvc) patchSysData(
+	ctx context.Context,
 	lg *zap.Logger,
 	mCfg *mongoCfg,
 	rCfg *restoreCfg,
@@ -1238,13 +1259,13 @@ func (r *PhysSvc) patchSysData(
 	stats *phys.RestoreShardStat,
 ) error {
 	lg.Info("preparing data")
-	err := r.prepareData(lg, mCfg, rCfg, bData)
+	err := r.prepareData(ctx, lg, mCfg, rCfg, bData)
 	if err != nil {
 		return errors.Wrap(err, "prepare data")
 	}
 
 	lg.Info("recovering oplog as standalone")
-	err = r.recoverStandaloneFromOplog(lg, mCfg, rCfg)
+	err = r.recoverStandaloneFromOplog(ctx, lg, mCfg, rCfg)
 	if err != nil {
 		return errors.Wrap(err, "recover oplog as standalone")
 	}
@@ -1252,7 +1273,7 @@ func (r *PhysSvc) patchSysData(
 	// apply pitr here
 
 	lg.Info("clean-up and reset replicaset config")
-	err = r.resetRS(lg, mCfg, rCfg, bData)
+	err = r.resetRS(ctx, lg, mCfg, rCfg, bData)
 	if err != nil {
 		return errors.Wrap(err, "clean-up, rs_reset")
 	}
@@ -1320,6 +1341,7 @@ func (r *PhysSvc) planCopyFiles(mCfg *mongoCfg, bData *bcpData, setName string) 
 }
 
 func (r *PhysSvc) copyFiles(
+	ctx context.Context,
 	lg *zap.Logger,
 	stg storage.Storage,
 	mCfg *mongoCfg,
@@ -1349,7 +1371,7 @@ func (r *PhysSvc) copyFiles(
 		bufPool <- allBufs[i*bufLen : (i+1)*bufLen : (i+1)*bufLen]
 	}
 
-	eg, egCtx := errgroup.WithContext(context.Background())
+	eg, egCtx := errgroup.WithContext(ctx)
 	eg.SetLimit(min(numWorkers, len(jobs)))
 
 	for _, job := range jobs {
@@ -1389,7 +1411,8 @@ func (r *PhysSvc) copyFiles(
 	if err := eg.Wait(); err != nil {
 		return err
 	}
-	return nil
+	// the loop also stops when ctx is canceled, without any copy failing
+	return ctx.Err()
 }
 
 // copyFile copies file from the storage into local FS.
@@ -1454,19 +1477,23 @@ func (r *PhysSvc) copyFile(
 	return nil
 }
 
-func (r *PhysSvc) prepareData(lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData) error {
+func (r *PhysSvc) prepareData(
+	ctx context.Context,
+	lg *zap.Logger,
+	mCfg *mongoCfg,
+	rCfg *restoreCfg,
+	bData *bcpData,
+) error {
 	err := r.startMongo(mCfg, rCfg, "--dbpath", mCfg.dbpath,
 		"--setParameter", "disableLogicalSessionCacheRefresh=true")
 	if err != nil {
 		return errors.Wrap(err, "start mongo")
 	}
 
-	c, err := tryConn(mCfg.tmpPort, path.Join(mCfg.dbpath, internalMongodLog))
+	c, err := tryConn(ctx, mCfg.tmpPort, path.Join(mCfg.dbpath, internalMongodLog))
 	if err != nil {
 		return errors.Wrap(err, "connect to mongo")
 	}
-
-	ctx := context.Background()
 
 	_, err = c.Database("local").Collection("replset.minvalid").DeleteMany(ctx, bson.D{})
 	if err != nil {
@@ -1506,10 +1533,15 @@ func (r *PhysSvc) prepareData(lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg, 
 		return errors.Wrap(err, "set oplogTruncateAfterPoint")
 	}
 
-	return r.shutdown(lg, mCfg, rCfg, c)
+	return r.shutdown(ctx, lg, mCfg, rCfg, c)
 }
 
-func (r *PhysSvc) recoverStandaloneFromOplog(lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg) error {
+func (r *PhysSvc) recoverStandaloneFromOplog(
+	ctx context.Context,
+	lg *zap.Logger,
+	mCfg *mongoCfg,
+	rCfg *restoreCfg,
+) error {
 	err := r.startMongo(mCfg, rCfg, "--dbpath", mCfg.dbpath,
 		"--setParameter", "recoverFromOplogAsStandalone=true",
 		"--setParameter", "takeUnstableCheckpointOnShutdown=true")
@@ -1517,15 +1549,21 @@ func (r *PhysSvc) recoverStandaloneFromOplog(lg *zap.Logger, mCfg *mongoCfg, rCf
 		return errors.Wrap(err, "start mongo")
 	}
 
-	c, err := tryConn(mCfg.tmpPort, path.Join(mCfg.dbpath, internalMongodLog))
+	c, err := tryConn(ctx, mCfg.tmpPort, path.Join(mCfg.dbpath, internalMongodLog))
 	if err != nil {
 		return errors.Wrap(err, "connect to mongo")
 	}
 
-	return r.shutdown(lg, mCfg, rCfg, c)
+	return r.shutdown(ctx, lg, mCfg, rCfg, c)
 }
 
-func (r *PhysSvc) resetRS(lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData) error {
+func (r *PhysSvc) resetRS(
+	ctx context.Context,
+	lg *zap.Logger,
+	mCfg *mongoCfg,
+	rCfg *restoreCfg,
+	bData *bcpData,
+) error {
 	err := r.startMongo(mCfg, rCfg, "--dbpath", mCfg.dbpath,
 		"--setParameter", "disableLogicalSessionCacheRefresh=true",
 		"--setParameter", "skipShardingConfigurationChecks=true")
@@ -1533,12 +1571,10 @@ func (r *PhysSvc) resetRS(lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg, bDat
 		return errors.Wrap(err, "start mongo")
 	}
 
-	c, err := tryConn(mCfg.tmpPort, path.Join(mCfg.dbpath, internalMongodLog))
+	c, err := tryConn(ctx, mCfg.tmpPort, path.Join(mCfg.dbpath, internalMongodLog))
 	if err != nil {
 		return errors.Wrap(err, "connect to mongo")
 	}
-
-	ctx := context.TODO()
 
 	if mCfg.nodeInfo.IsConfigSrv() {
 		_, err = c.Database("config").Collection("mongos").DeleteMany(ctx, bson.D{})
@@ -1626,7 +1662,11 @@ func (r *PhysSvc) resetRS(lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg, bDat
 			break
 		}
 		lg.Debug("drop config.system.sessions: BackgroundOperationInProgressForNamespace, retrying")
-		time.Sleep(time.Second * time.Duration(i+1))
+		select {
+		case <-time.After(time.Second * time.Duration(i+1)):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	if err != nil {
 		return errors.Wrap(err, "drop config.system.sessions")
@@ -1650,7 +1690,7 @@ func (r *PhysSvc) resetRS(lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg, bDat
 		return errors.Wrapf(err, "update rs.member host to %s", mCfg.nodeInfo.Me)
 	}
 
-	return r.shutdown(lg, mCfg, rCfg, c)
+	return r.shutdown(ctx, lg, mCfg, rCfg, c)
 }
 
 func (r *PhysSvc) getShardMapping(mCfg *mongoCfg, rCfg *restoreCfg, bcp *backup.BackupMeta) map[string]string {
@@ -1729,7 +1769,7 @@ func (r *PhysSvc) startMongo(mCfg *mongoCfg, rCfg *restoreCfg, opts ...string) e
 // Tries to connect to mongo n times, timeout is applied for each try.
 // If a try is unsuccessful, it will check the mongo logs and retry if
 // there are no errors or fatals.
-func tryConn(port int, logpath string) (*mongo.Client, error) {
+func tryConn(ctx context.Context, port int, logpath string) (*mongo.Client, error) {
 	type mlog struct {
 		T struct {
 			Date string `json:"$date"`
@@ -1742,7 +1782,7 @@ func tryConn(port int, logpath string) (*mongo.Client, error) {
 	var err error
 	host := fmt.Sprintf("mongodb://localhost:%d", port)
 	for i := 0; i < tryConnCount; i++ {
-		cn, err = connect.MongoConnect(context.Background(), host,
+		cn, err = connect.MongoConnect(ctx, host,
 			connect.AppName("pbm-physical-restore"),
 			connect.Direct(true),
 			connect.WriteConcern(writeconcern.W1()),
@@ -1751,6 +1791,9 @@ func tryConn(port int, logpath string) (*mongo.Client, error) {
 		)
 		if err == nil {
 			return cn, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 
 		f, ferr := os.Open(logpath)
@@ -1776,16 +1819,22 @@ func tryConn(port int, logpath string) (*mongo.Client, error) {
 	return nil, errors.Errorf("failed to  connect after %d tries: %v", tryConnCount, err)
 }
 
-func (r *PhysSvc) shutdown(lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg, c *mongo.Client) error {
+func (r *PhysSvc) shutdown(
+	ctx context.Context,
+	lg *zap.Logger,
+	mCfg *mongoCfg,
+	rCfg *restoreCfg,
+	c *mongo.Client,
+) error {
 	timeout := rCfg.mongodShutdownTimeout
-	err := shutdownImpl(c, mCfg.dbpath, false, mCfg.tmpPort, timeout)
+	err := shutdownImpl(ctx, c, mCfg.dbpath, false, mCfg.tmpPort, timeout)
 	if err != nil {
 		if strings.Contains(err.Error(), "ConflictingOperationInProgress") {
 			lg.Warn(
 				"try force shutdown",
 				zap.NamedError("reason", err),
 			)
-			err = shutdownImpl(c, mCfg.dbpath, true, mCfg.tmpPort, timeout)
+			err = shutdownImpl(ctx, c, mCfg.dbpath, true, mCfg.tmpPort, timeout)
 			return errors.Wrap(err, "force shutdown mongo")
 		}
 
@@ -1795,9 +1844,18 @@ func (r *PhysSvc) shutdown(lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg, c *
 	return nil
 }
 
-func shutdownImpl(c *mongo.Client, dbpath string, force bool, port int, timeout time.Duration) error {
-	res := c.Database("admin").RunCommand(context.TODO(),
-		bson.D{{"shutdown", 1}, {"force", force}})
+func shutdownImpl(
+	ctx context.Context,
+	c *mongo.Client,
+	dbpath string,
+	force bool,
+	port int,
+	timeout time.Duration,
+) error {
+	res := c.Database("admin").RunCommand(
+		ctx,
+		bson.D{{"shutdown", 1}, {"force", force}},
+	)
 	err := res.Err()
 	if err != nil && !strings.Contains(err.Error(), "connection closed unexpectedly by the other side") {
 		return errors.Wrapf(err, "run shutdown (force: %v)", force)
@@ -1868,6 +1926,7 @@ func waitMgoFreePort(p int) error {
 }
 
 // doFullCleanup is node's cleanup strategy for deleting the whole dbpath.
+// It doesn't accept context because it must also run after the restore is canceled.
 func (r *PhysSvc) doFullCleanup(lg *zap.Logger, mCfg *mongoCfg) error {
 	lg.Warn("apply full cleanup strategy")
 	// mongod must not write into dbpath while it's being removed

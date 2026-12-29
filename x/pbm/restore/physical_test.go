@@ -185,6 +185,88 @@ func TestCheckReplsets(t *testing.T) {
 	}
 }
 
+func TestSaveClusterError(t *testing.T) {
+	t.Run("status is saved", func(t *testing.T) {
+		repo := newTestRepo(t)
+		insertWithNodes(t, repo, "rst", "rs0", "rs0-1")
+
+		physSvc := &PhysSvc{repo: repo}
+		physSvc.saveClusterError(zap.NewNop(), "rst", errors.New("boom"))
+
+		got, err := repo.Get(t.Context(), "rst")
+		if err != nil {
+			t.Fatalf("get restore: %v", err)
+		}
+		if got.Status != StatusError || got.Error != "boom" {
+			t.Errorf("status, error = (%q, %q), want (%q, %q)", got.Status, got.Error, StatusError, "boom")
+		}
+	})
+
+	t.Run("failure is logged", func(t *testing.T) {
+		core, logs := observer.New(zapcore.ErrorLevel)
+
+		physSvc := &PhysSvc{repo: newTestRepo(t)}
+		physSvc.saveClusterError(zap.New(core), "missing", errors.New("boom"))
+		if logs.FilterMessage("set cluster error status").Len() != 1 {
+			t.Errorf("logs = %+v, want one %q", logs.All(), "set cluster error status")
+		}
+	})
+}
+
+func TestSaveRSError(t *testing.T) {
+	t.Run("status is saved", func(t *testing.T) {
+		repo := newTestRepo(t)
+		insertWithNodes(t, repo, "rst", "rs0", "rs0-1")
+
+		physSvc := &PhysSvc{repo: repo}
+		physSvc.saveRSError(zap.NewNop(), "rst", "rs0", errors.New("boom"))
+
+		meta, err := repo.Get(t.Context(), "rst")
+		if err != nil {
+			t.Fatalf("get restore: %v", err)
+		}
+		got := meta.Replsets[0]
+		if got.Status != StatusError || got.Error != "boom" {
+			t.Errorf("status, error = (%q, %q), want (%q, %q)", got.Status, got.Error, StatusError, "boom")
+		}
+	})
+
+	t.Run("failure is logged", func(t *testing.T) {
+		core, logs := observer.New(zapcore.ErrorLevel)
+
+		physSvc := &PhysSvc{repo: newTestRepo(t)}
+		physSvc.saveRSError(zap.New(core), "missing", "rs0", errors.New("boom"))
+		if logs.FilterMessage("set RS error status").Len() != 1 {
+			t.Errorf("logs = %+v, want one %q", logs.All(), "set RS error status")
+		}
+	})
+}
+
+func TestSaveNodeError(t *testing.T) {
+	t.Run("status is saved", func(t *testing.T) {
+		repo := newTestRepo(t)
+		insertWithNodes(t, repo, "rst", "rs0", "rs0-1")
+
+		physSvc := &PhysSvc{repo: repo}
+		physSvc.saveNodeError(zap.NewNop(), "rst", "rs0", "rs0-1", errors.New("boom"))
+
+		got := getNode(t, repo, "rst", "rs0", "rs0-1")
+		if got.Status != StatusError || got.Error != "boom" {
+			t.Errorf("status, error = (%q, %q), want (%q, %q)", got.Status, got.Error, StatusError, "boom")
+		}
+	})
+
+	t.Run("failure is logged", func(t *testing.T) {
+		core, logs := observer.New(zapcore.ErrorLevel)
+
+		physSvc := &PhysSvc{repo: newTestRepo(t)}
+		physSvc.saveNodeError(zap.New(core), "missing", "rs0", "rs0-1", errors.New("boom"))
+		if logs.FilterMessage("set node error status").Len() != 1 {
+			t.Errorf("logs = %+v, want one %q", logs.All(), "set node error status")
+		}
+	})
+}
+
 func TestResolveBcpFiles(t *testing.T) {
 	lg := zap.NewNop()
 	const rsName = "rs0"
@@ -655,7 +737,7 @@ func TestShutdown(t *testing.T) {
 
 		physSvc := &PhysSvc{}
 		rCfg := &restoreCfg{mongodShutdownTimeout: time.Minute}
-		if err := physSvc.shutdown(zap.NewNop(), mCfg, rCfg, node); err != nil {
+		if err := physSvc.shutdown(t.Context(), zap.NewNop(), mCfg, rCfg, node); err != nil {
 			t.Fatalf("shutdown: %v", err)
 		}
 		if size := lockFileSize(t, mCfg.dbpath); size != 0 {
@@ -902,7 +984,7 @@ func TestRestoreData(t *testing.T) {
 			core, logs := observer.New(zapcore.DebugLevel)
 
 			physSvc := &PhysSvc{}
-			err = physSvc.restoreData(zap.New(core), stg, mCfg, &restoreCfg{numParallelFiles: 1}, bData)
+			err = physSvc.restoreData(t.Context(), zap.New(core), stg, mCfg, &restoreCfg{numParallelFiles: 1}, bData)
 			if err == nil {
 				t.Fatal("restoreData: want error")
 			}
@@ -918,6 +1000,27 @@ func TestRestoreData(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("dbpath is wiped if the restore is canceled", func(t *testing.T) {
+		dbpath := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dbpath, "first.wt"), []byte("data"), 0o600); err != nil {
+			t.Fatalf("write file: %v", err)
+		}
+		mCfg := &mongoCfg{dbpath: dbpath, nodeInfo: &topo.NodeInfo{SetName: rsName}}
+		bData := &bcpData{files: []files{{BcpName: bcpName, Data: []backup.File{{Name: "first.wt"}}}}}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		physSvc := &PhysSvc{}
+		stg := newFSStorage(t, t.TempDir())
+		err := physSvc.restoreData(ctx, zap.NewNop(), stg, mCfg, &restoreCfg{numParallelFiles: 1}, bData)
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("error = %v, want %v", err, context.Canceled)
+		}
+		if got := dirNames(t, dbpath); len(got) != 0 {
+			t.Errorf("dbpath content = %v, want none", got)
+		}
+	})
 }
 
 func TestPlanCopyFiles(t *testing.T) {
@@ -996,6 +1099,50 @@ func TestPlanCopyFiles(t *testing.T) {
 			got := physSvc.planCopyFiles(&mongoCfg{dbpath: dbpath}, &bcpData{files: tc.files}, rsName)
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("planCopyFiles = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCopyFiles(t *testing.T) {
+	const (
+		bcpName = "bcp"
+		rsName  = "rs1"
+	)
+	names := []string{"a.wt", "b.wt", "c.wt"}
+
+	for _, tc := range []struct {
+		name     string
+		canceled bool
+		want     []string
+		wantErr  error
+	}{
+		{name: "all files are copied", want: names},
+		{name: "nothing is copied if the restore is canceled", canceled: true, wantErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.canceled {
+				cancel()
+			}
+
+			stg := newFSStorage(t, t.TempDir())
+			set := files{BcpName: bcpName, Cmpr: compress.CompressionTypeNone}
+			for _, name := range names {
+				saveFile(t, stg, path.Join(bcpName, rsName, name), strings.NewReader("data"), set.Cmpr)
+				set.Data = append(set.Data, backup.File{Name: name, Fmode: 0o600})
+			}
+			mCfg := &mongoCfg{dbpath: t.TempDir(), nodeInfo: &topo.NodeInfo{SetName: rsName}}
+			bData := &bcpData{files: []files{set}}
+
+			physSvc := &PhysSvc{}
+			err := physSvc.copyFiles(ctx, zap.NewNop(), stg, mCfg, &restoreCfg{numParallelFiles: 1}, bData)
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("error = %v, want %v", err, tc.wantErr)
+			}
+			if got := dirNames(t, mCfg.dbpath); !slices.Equal(got, tc.want) {
+				t.Errorf("dbpath content = %v, want %v", got, tc.want)
 			}
 		})
 	}
