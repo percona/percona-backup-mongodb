@@ -414,7 +414,8 @@ func (r *PhysSvc) Run(
 
 	lg.Debug("running physical restore", zap.Int("tmp-port", mCfg.tmpPort))
 
-	// todo: turn off status svc
+	r.statusSvc.SetRstMode()
+	defer r.statusSvc.UnsetRstMode()
 
 	// On this stage, mongod is gonna be turned off.
 	lg.Info("stopping mongod and flushing old data")
