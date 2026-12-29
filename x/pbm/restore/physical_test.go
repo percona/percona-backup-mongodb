@@ -64,6 +64,16 @@ func TestCheckBackup(t *testing.T) {
 			wantErr: "backup version (v2.0.0) is not compatible",
 		},
 		{
+			name:    "logical backup",
+			bcp:     backup.BackupMeta{Type: defs.LogicalBackup, Status: backup.StatusDone, PBMVersion: current},
+			wantErr: "backup type logical is not supported",
+		},
+		{
+			name:    "external backup",
+			bcp:     backup.BackupMeta{Type: defs.ExternalBackup, Status: backup.StatusDone, PBMVersion: current},
+			wantErr: "backup type external is not supported",
+		},
+		{
 			name:    "backup in progress",
 			bcp:     backup.BackupMeta{Type: defs.PhysicalBackup, Status: backup.StatusInProgress, PBMVersion: current},
 			wantErr: "status: inProgress",

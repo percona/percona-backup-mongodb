@@ -1911,6 +1911,10 @@ func getRS(bcp *backup.BackupMeta, rs string) *backup.BackupReplset {
 
 // checkBackup verifies, by its metadata only, that the backup can be restored.
 func checkBackup(bcp *backup.BackupMeta) error {
+	if bcp.Type != defs.PhysicalBackup && bcp.Type != defs.IncrementalBackup {
+		return errors.Errorf("backup type %s is not supported by physical restore", bcp.Type)
+	}
+
 	if bcp.Status != backup.StatusDone {
 		return errors.Errorf("backup wasn't successful: status: %s, error: %s", bcp.Status, bcp.Error)
 	}
