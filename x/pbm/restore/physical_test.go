@@ -3,8 +3,13 @@ package restore
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"flag"
 	"fmt"
+	"io"
+	"math/rand/v2"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
@@ -16,8 +21,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moby/moby/api/types/container"
 	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/modules/mongodb"
 	"github.com/testcontainers/testcontainers-go/wait"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -38,7 +46,10 @@ import (
 	"github.com/percona/percona-backup-mongodb/x/pbm/version"
 )
 
-const mongoImage = "percona/percona-server-mongodb:8.0"
+const (
+	mongoImage = "percona/percona-server-mongodb:8.0"
+	mongoPort  = "27017/tcp"
+)
 
 func TestCheckBackup(t *testing.T) {
 	current := version.Current().Version
@@ -592,7 +603,7 @@ func TestNodeShutdown(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			rs := startMongoRS(t, tc.size, true)
+			rs := startMongoRS(t, tc.size)
 
 			ctx, cancel := context.WithTimeout(t.Context(), shutdownTimeout)
 			defer cancel()
@@ -617,9 +628,14 @@ func TestNodeShutdown(t *testing.T) {
 	// and the test is a remote client for mongod in the container
 	t.Run("remote connection without auth", func(t *testing.T) {
 		t.Parallel()
-		node := startMongoRS(t, 1, false).nodes[0]
+		ctr, err := mongodb.Run(t.Context(), mongoImage, mongodb.WithReplicaSet("rs0"))
+		testcontainers.CleanupContainer(t, ctr, testcontainers.StopTimeout(0))
+		if err != nil {
+			t.Fatalf("start mongodb replica set: %v", err)
+		}
+		node := connectMongo(t, ctr, "")
 
-		err := nodeShutdown(t.Context(), node)
+		err = nodeShutdown(t.Context(), node)
 		if err == nil {
 			t.Fatal("nodeShutdown: want error")
 		}
@@ -628,6 +644,22 @@ func TestNodeShutdown(t *testing.T) {
 		}
 		if err := node.Ping(t.Context(), nil); err != nil {
 			t.Errorf("ping after rejected shutdown: %v", err)
+		}
+	})
+}
+
+func TestShutdown(t *testing.T) {
+	t.Run("mongod is down and its port is free", func(t *testing.T) {
+		t.Parallel()
+		mCfg, node := startMongoWithHostDBpath(t)
+
+		physSvc := &PhysSvc{}
+		rCfg := &restoreCfg{mongodShutdownTimeout: time.Minute}
+		if err := physSvc.shutdown(zap.NewNop(), mCfg, rCfg, node); err != nil {
+			t.Fatalf("shutdown: %v", err)
+		}
+		if size := lockFileSize(t, mCfg.dbpath); size != 0 {
+			t.Errorf("lock file size = %d, want 0", size)
 		}
 	})
 }
@@ -888,6 +920,273 @@ func TestRestoreData(t *testing.T) {
 	}
 }
 
+func TestPlanCopyFiles(t *testing.T) {
+	const (
+		rsName = "rs0"
+		dbpath = "/data/db"
+	)
+	none := compress.CompressionTypeNone
+
+	// f is a test constructor for the backup.File fields
+	f := func(name string, off, length, size int64) backup.File {
+		return backup.File{Name: name, Off: off, Len: length, Size: size}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		files []files
+		want  []copyFileJob
+	}{
+		{
+			name: "no files",
+		},
+		{
+			name: "layers and blocks of one file are grouped, base first",
+			// files are ordered from the target to the base
+			files: []files{
+				{BcpName: "bcp-target", Cmpr: none, Data: []backup.File{
+					f("coll-1.wt", 32, 16, 48),
+				}},
+				{BcpName: "bcp-base", Cmpr: none, Data: []backup.File{
+					f("coll-1.wt", 0, 16, 48),
+					f("coll-1.wt", 16, 16, 48),
+					f("index-2.wt", 0, 0, 100),
+				}},
+			},
+			want: []copyFileJob{
+				{dst: "/data/db/coll-1.wt", ops: []copyOp{
+					{src: "bcp-base/rs0/coll-1.wt.0-16", fMeta: f("coll-1.wt", 0, 16, 48), cmpr: none},
+					{src: "bcp-base/rs0/coll-1.wt.16-16", fMeta: f("coll-1.wt", 16, 16, 48), cmpr: none},
+					{src: "bcp-target/rs0/coll-1.wt.32-16", fMeta: f("coll-1.wt", 32, 16, 48), cmpr: none},
+				}},
+				{dst: "/data/db/index-2.wt", ops: []copyOp{
+					{src: "bcp-base/rs0/index-2.wt", fMeta: f("index-2.wt", 0, 0, 100), cmpr: none},
+				}},
+			},
+		},
+		{
+			name: "directory-only entry has no ops",
+			files: []files{
+				{BcpName: bcpDir, Data: []backup.File{f("somedir/coll.wt", -1, -1, -1)}},
+			},
+			want: []copyFileJob{
+				{dst: "/data/db/somedir/coll.wt"},
+			},
+		},
+		{
+			name: "dbpath is cut from the destination (PBM-1058)",
+			files: []files{
+				{BcpName: "bcp1", Cmpr: none, dbpath: "/data/source", Data: []backup.File{
+					f("/data/source/coll-9.wt", 0, 16, 16),
+				}},
+			},
+			want: []copyFileJob{
+				{dst: "/data/db/coll-9.wt", ops: []copyOp{
+					{
+						src:   "bcp1/rs0/data/source/coll-9.wt.0-16",
+						fMeta: f("/data/source/coll-9.wt", 0, 16, 16),
+						cmpr:  none,
+					},
+				}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			physSvc := &PhysSvc{}
+			got := physSvc.planCopyFiles(&mongoCfg{dbpath: dbpath}, &bcpData{files: tc.files}, rsName)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("planCopyFiles = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCopyFile(t *testing.T) {
+	const src = "bcp/rs0/coll.wt"
+	none := compress.CompressionTypeNone
+	physSvc := &PhysSvc{}
+
+	t.Run("content", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			existing string // content of the destination file, empty if there is no file
+			src      string
+			fMeta    backup.File
+			want     string
+		}{
+			{
+				name:  "new file",
+				src:   "0123456789",
+				fMeta: backup.File{Size: 10},
+				want:  "0123456789",
+			},
+			{
+				name:  "size is not known",
+				src:   "0123456789",
+				fMeta: backup.File{},
+				want:  "0123456789",
+			},
+			{
+				name:     "block is written at its offset",
+				existing: "0123456789",
+				src:      "abc",
+				fMeta:    backup.File{Off: 4, Len: 3, Size: 10},
+				want:     "0123abc789",
+			},
+			{
+				name:     "first block doesn't change the rest of the file",
+				existing: "0123456789",
+				src:      "abc",
+				fMeta:    backup.File{Off: 0, Len: 3, Size: 10},
+				want:     "abc3456789",
+			},
+			{
+				name:     "file has shrunk since the previous backup",
+				existing: "0123456789",
+				src:      "abc",
+				fMeta:    backup.File{Off: 2, Len: 3, Size: 6},
+				want:     "01abc5",
+			},
+			{
+				name:     "file has grown since the previous backup",
+				existing: "0123",
+				src:      "abc",
+				fMeta:    backup.File{Off: 4, Len: 3, Size: 10},
+				want:     "0123abc\x00\x00\x00",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// data is copied differently if the buffer size is configured
+				for _, bufSize := range []int{0, 2} {
+					t.Run(fmt.Sprintf("bufSize=%d", bufSize), func(t *testing.T) {
+						stg := newFSStorage(t, t.TempDir())
+						saveFile(t, stg, src, strings.NewReader(tc.src), none)
+						dst := filepath.Join(t.TempDir(), "coll.wt")
+						if tc.existing != "" {
+							if err := os.WriteFile(dst, []byte(tc.existing), 0o600); err != nil {
+								t.Fatalf("write destination file: %v", err)
+							}
+						}
+
+						fMeta := tc.fMeta
+						fMeta.Fmode = 0o600
+						rCfg := &restoreCfg{bufSize: bufSize}
+						err := physSvc.copyFile(zap.NewNop(), stg, rCfg, src, dst, fMeta, none, make([]byte, 2))
+						if err != nil {
+							t.Fatalf("copyFile: %v", err)
+						}
+						got, err := os.ReadFile(dst)
+						if err != nil {
+							t.Fatalf("read destination file: %v", err)
+						}
+						if string(got) != tc.want {
+							t.Errorf("content = %q, want %q", got, tc.want)
+						}
+					})
+				}
+			})
+		}
+	})
+
+	t.Run("compression", func(t *testing.T) {
+		want := strings.Repeat("0123456789", 10_000)
+		for _, cmpr := range []compress.CompressionType{
+			compress.CompressionTypeNone,
+			compress.CompressionTypeGZIP,
+			compress.CompressionTypePGZIP,
+			compress.CompressionTypeSNAPPY,
+			compress.CompressionTypeLZ4,
+			compress.CompressionTypeS2,
+			compress.CompressionTypeZstandard,
+		} {
+			t.Run(string(cmpr), func(t *testing.T) {
+				stg := newFSStorage(t, t.TempDir())
+				saveFile(t, stg, src, strings.NewReader(want), cmpr)
+				dst := filepath.Join(t.TempDir(), "coll.wt")
+
+				fMeta := backup.File{Fmode: 0o600, Size: int64(len(want))}
+				err := physSvc.copyFile(zap.NewNop(), stg, &restoreCfg{}, src, dst, fMeta, cmpr, make([]byte, 1024))
+				if err != nil {
+					t.Fatalf("copyFile: %v", err)
+				}
+				got, err := os.ReadFile(dst)
+				if err != nil {
+					t.Fatalf("read destination file: %v", err)
+				}
+				if string(got) != want {
+					t.Errorf("content of %d bytes differs from the source of %d bytes", len(got), len(want))
+				}
+			})
+		}
+	})
+
+	t.Run("file mode is taken from the backup", func(t *testing.T) {
+		stg := newFSStorage(t, t.TempDir())
+		saveFile(t, stg, src, strings.NewReader("data"), none)
+		dst := filepath.Join(t.TempDir(), "coll.wt")
+
+		fMeta := backup.File{Fmode: 0o400}
+		err := physSvc.copyFile(zap.NewNop(), stg, &restoreCfg{}, src, dst, fMeta, none, make([]byte, 1024))
+		if err != nil {
+			t.Fatalf("copyFile: %v", err)
+		}
+		fi, err := os.Stat(dst)
+		if err != nil {
+			t.Fatalf("stat destination file: %v", err)
+		}
+		if fi.Mode() != fMeta.Fmode {
+			t.Errorf("mode = %v, want %v", fi.Mode(), fMeta.Fmode)
+		}
+	})
+
+	t.Run("errors", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			src     string
+			dst     string
+			cmpr    compress.CompressionType
+			wantErr string
+		}{
+			{
+				name:    "source file doesn't exist",
+				src:     "bcp/rs0/missing.wt",
+				dst:     "coll.wt",
+				cmpr:    none,
+				wantErr: "create source reader",
+			},
+			{
+				name:    "source file is not compressed",
+				src:     src,
+				dst:     "coll.wt",
+				cmpr:    compress.CompressionTypeGZIP,
+				wantErr: "decompress object",
+			},
+			{
+				name:    "destination directory doesn't exist",
+				src:     src,
+				dst:     "missing/coll.wt",
+				cmpr:    none,
+				wantErr: "create/open destination file",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				stg := newFSStorage(t, t.TempDir())
+				saveFile(t, stg, src, strings.NewReader("not compressed data"), none)
+				dst := filepath.Join(t.TempDir(), tc.dst)
+
+				fMeta := backup.File{Fmode: 0o600}
+				err := physSvc.copyFile(zap.NewNop(), stg, &restoreCfg{}, tc.src, dst, fMeta, tc.cmpr, make([]byte, 1024))
+				if err == nil {
+					t.Fatal("copyFile: want error")
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Errorf("error = %q, want it to contain %q", err, tc.wantErr)
+				}
+			})
+		}
+	})
+}
+
 func TestDoFullCleanup(t *testing.T) {
 	physSvc := &PhysSvc{}
 
@@ -958,6 +1257,128 @@ func TestDoFullCleanup(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRemoveAll(t *testing.T) {
+	const rotatedLog = internalMongodLog + ".2025-05-15T14-33-34"
+
+	for _, tc := range []struct {
+		name  string
+		rules []fileSkipRule
+		want  []string
+	}{
+		{
+			name: "everything is removed without skip rules",
+		},
+		{
+			name:  "internal mongod logs are skipped",
+			rules: []fileSkipRule{getInternalLogFileSkipRule()},
+			want:  []string{internalMongodLog, rotatedLog},
+		},
+		{
+			name: "file is skipped if any rule matches",
+			rules: []fileSkipRule{
+				getInternalLogFileSkipRule(),
+				func(f string) bool { return f == "subdir" },
+			},
+			want: []string{internalMongodLog, rotatedLog, "subdir"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, name := range []string{"subdir", "empty"} {
+				if err := os.Mkdir(filepath.Join(dir, name), 0o700); err != nil {
+					t.Fatalf("create dir: %v", err)
+				}
+			}
+			for _, name := range []string{"file.wt", "subdir/file.wt", internalMongodLog, rotatedLog} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte("data"), 0o600); err != nil {
+					t.Fatalf("write file: %v", err)
+				}
+			}
+
+			if err := removeAll(zap.NewNop(), dir, tc.rules...); err != nil {
+				t.Fatalf("removeAll: %v", err)
+			}
+			if got := dirNames(t, dir); !slices.Equal(got, tc.want) {
+				t.Errorf("dir content = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("dir doesn't exist", func(t *testing.T) {
+		err := removeAll(zap.NewNop(), filepath.Join(t.TempDir(), "missing"))
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("error = %v, want %v", err, os.ErrNotExist)
+		}
+	})
+}
+
+var (
+	storagePath = flag.String("storage-path", os.TempDir(), "FS/NFS file storage dir path")
+	storageFile = flag.String("storage-file", "", "path to existing file on storage (relative to storage path)")
+	fileSize    = flag.Int64("file-size", 100, "file size in MiB that will be generated and downloaded")
+	localPath   = flag.String("local-path", os.TempDir(), "local path where test file will be downloaded")
+	bufSize     = flag.Int("buf-size", 0, "restore buffer size: size of internal write buffer, 0 for 32KiB default")
+	cleanup     = flag.Bool("cleanup", true, "cleanup generated/downloaded files after the benchmark")
+	compression = flag.String("compression", string(compress.CompressionTypeNone),
+		"compression type: none|gzip|pgzip|snappy|lz4|s2|zstd")
+)
+
+// BenchmarkCopyFile measures download speed from FS/NFS storage specified with
+// `storage-path` into `local-path`, for different file and buffer sizes.
+// Only the copy (download) operation is measured.
+//
+// "generated file" creates a file of size `file-size` on the storage:
+/*
+for sz in 10 50 100 500 2000; do
+go test -v -run='^$' -bench='^BenchmarkCopyFile$/^generated_file$' ./pbm/restore/ -benchtime=10x \
+	-storage-path=/tmp/backup-storage \
+	-file-size=$sz \
+	-local-path=/tmp \
+	-buf-size=$((5*1024*1024))
+done
+*/
+// "existing file" uses `storage-file`, and it's skipped if the file isn't specified:
+/*
+mkdir -p /tmp/backup-storage/backup-name/ && mkdir -p /tmp/local-storage
+dd if=/dev/urandom of=/tmp/backup-storage/backup-name/pbm-test-file bs=1M count=1024 status=progress
+go test -v -run='^$' -bench='^BenchmarkCopyFile$/^existing_file$' ./pbm/restore/ -benchtime=10x \
+	-storage-path=/tmp/backup-storage \
+	-storage-file=backup-name/pbm-test-file \
+	-local-path=/tmp/local-storage \
+	-buf-size=$((5*1024*1024))
+*/
+func BenchmarkCopyFile(b *testing.B) {
+	cmpr := compress.CompressionType(*compression)
+	if !compress.IsValidCompressionType(*compression) {
+		b.Fatalf("invalid compression type: %s", *compression)
+	}
+
+	b.Run("generated file", func(b *testing.B) {
+		size := *fileSize * mib
+		src := fmt.Sprintf("copyfile-bench-%d", rand.Uint64())
+		stg := newFSStorage(b, *storagePath)
+		if *cleanup {
+			b.Cleanup(func() { _ = stg.Delete(src) })
+		}
+		saveFile(b, stg, src, io.LimitReader(randomDataSrc{}, size), cmpr)
+
+		benchmarkCopyFile(b, stg, src, size, cmpr)
+	})
+
+	b.Run("existing file", func(b *testing.B) {
+		if *storageFile == "" {
+			b.Skip("storage-file isn't specified")
+		}
+		stg := newFSStorage(b, *storagePath)
+		fi, err := stg.FileStat(*storageFile)
+		if err != nil {
+			b.Fatalf("stat storage file: %v", err)
+		}
+
+		benchmarkCopyFile(b, stg, *storageFile, fi.Size, cmpr)
+	})
 }
 
 // bcpEnv is a service with an empty backup repo and an empty backup storage.
@@ -1040,105 +1461,306 @@ func (e *bcpEnv) loadBackups(t *testing.T, dir string, names ...string) {
 	e.stg = stg
 }
 
+const mib = 1024 * 1024
+
+// benchmarkCopyFile copies src from the storage into a new local file in each
+// iteration. size is the number of bytes used for calculating the speed.
+func benchmarkCopyFile(b *testing.B, stg storage.Storage, src string, size int64, cmpr compress.CompressionType) {
+	b.Helper()
+
+	dstDir, err := os.MkdirTemp(*localPath, "copyfile-bench-*")
+	if err != nil {
+		b.Fatalf("create local dir: %v", err)
+	}
+	if *cleanup {
+		b.Cleanup(func() { _ = os.RemoveAll(dstDir) })
+	}
+
+	// the same buffer size as in the restore
+	fsCfg := &fsconfig.Config{RestoreBuffSize: *bufSize}
+	rCfg := &restoreCfg{bufSize: fsCfg.GetRestoreBuffSize()}
+	cpbuf := make([]byte, 32*1024)
+	if rCfg.bufSize != 0 {
+		cpbuf = make([]byte, rCfg.bufSize)
+	}
+
+	physSvc := &PhysSvc{}
+	lg := zap.NewNop()
+	b.SetBytes(size)
+
+	i := 0
+	for b.Loop() {
+		dst := filepath.Join(dstDir, strconv.Itoa(i))
+		i++
+
+		start := time.Now()
+		if err := physSvc.copyFile(lg, stg, rCfg, src, dst, backup.File{Fmode: 0o600}, cmpr, cpbuf); err != nil {
+			b.Fatalf("copyFile: %v", err)
+		}
+		elapsed := time.Since(start)
+
+		sizeMiB := float64(size) / mib
+		b.Logf("size: %.2f MiB, buffer: %d B, time: %s, speed: %.2f MiB/s",
+			sizeMiB, len(cpbuf), elapsed, sizeMiB/elapsed.Seconds())
+	}
+}
+
+// randomDataSrc is an endless source of random data.
+type randomDataSrc struct{}
+
+func (randomDataSrc) Read(p []byte) (int, error) {
+	var buf [8]byte
+	for i := 0; i < len(p); i += len(buf) {
+		binary.LittleEndian.PutUint64(buf[:], rand.Uint64())
+		copy(p[i:], buf[:])
+	}
+	return len(p), nil
+}
+
+// newFSStorage returns the filesystem storage within dir.
+func newFSStorage(tb testing.TB, dir string) storage.Storage {
+	tb.Helper()
+
+	stg, err := fs.New(&fsconfig.Config{Path: dir})
+	if err != nil {
+		tb.Fatalf("create storage: %v", err)
+	}
+	return stg
+}
+
+// saveFile compresses data and stores it as the named file on the storage.
+func saveFile(tb testing.TB, stg storage.Storage, name string, data io.Reader, cmpr compress.CompressionType) {
+	tb.Helper()
+
+	pr, pw := io.Pipe()
+	go func() {
+		w, err := compress.Compress(pw, cmpr, nil)
+		if err == nil {
+			_, err = io.Copy(w, data)
+			err = errors.Join(err, w.Close())
+		}
+		pw.CloseWithError(err)
+	}()
+
+	err := stg.Save(name, pr)
+	pr.CloseWithError(err) // stop compressing if saving fails
+	if err != nil {
+		tb.Fatalf("save %s: %v", name, err)
+	}
+}
+
 // unchanged is a file with no data in an incremental backup.
 func unchanged(name string) backup.File {
 	return backup.File{Name: name, Off: -1, Len: -1}
 }
 
-// mongoRS is a replica set with all members running in a single container.
+// mongoRS is a replica set with each member running in its own container.
 type mongoRS struct {
-	ctr   testcontainers.Container
+	ctrs  []*mongodb.MongoDBContainer
 	nodes []*mongo.Client // direct connection for each member
 }
 
-// startMongoRS starts replica set with the given number of members.
-// Members are advertised under localhost, so they reach each other within
-// the container, while the test connects directly to the mapped ports.
-func startMongoRS(t *testing.T, size int, auth bool) *mongoRS {
+// startMongoRS starts replica set with auth and the given number of members.
+// Members are advertised under the container IPs, so they reach each other,
+// while the test connects directly to the mapped ports.
+func startMongoRS(t *testing.T, size int) *mongoRS {
 	t.Helper()
 
 	const (
-		firstPort = 27017
-		script    = `
-set -e
-if [ "$AUTH" = true ]; then
-	head -c 256 /dev/urandom | base64 -w0 > /tmp/key
-	chmod 400 /tmp/key
-	opts="--keyFile /tmp/key"
-fi
-for ((i = 0; i < SIZE; i++)); do
-	mkdir /tmp/db$i
-	mongod --replSet rs0 --port $((FIRST_PORT + i)) --dbpath /tmp/db$i --bind_ip_all \
-		--fork --logpath /tmp/db$i.log $opts
-done
-mongosh --quiet --port $FIRST_PORT --eval '
-	const size = Number(process.env.SIZE), port = Number(process.env.FIRST_PORT);
-	// Only the first member can become primary. Without an electable secondary,
-	// mongod refuses to shut down the primary unless it is forced.
-	const members = [...Array(size).keys()].map(i => (
-		{_id: i, host: "127.0.0.1:" + (port + i), priority: i == 0 ? 1 : 0}));
-	rs.initiate({_id: "rs0", members, settings: {electionTimeoutMillis: 2000}});
-	while (!db.hello().isWritablePrimary) sleep(100);
-	db.getSiblingDB("admin").createUser({user: "pbm", pwd: "pbm", roles: ["root"]}, {w: size});
-'
-echo "replica set is ready"
-exec sleep infinity`
+		rsName = "rs0"
+		// key file must belong to the mongod user, which isn't possible with copied files
+		entrypoint = `echo testkey > /tmp/key && chmod 400 /tmp/key && exec /entrypoint.sh "$@"`
 	)
-
-	ports := make([]string, size)
-	for i := range ports {
-		ports[i] = fmt.Sprintf("%d/tcp", firstPort+i)
-	}
-
 	ctx := t.Context()
-	ctr, err := testcontainers.Run(ctx, mongoImage,
-		testcontainers.WithEntrypoint("bash", "-c", script),
-		testcontainers.WithEnv(map[string]string{
-			"SIZE":       strconv.Itoa(size),
-			"FIRST_PORT": strconv.Itoa(firstPort),
-			"AUTH":       strconv.FormatBool(auth),
-		}),
-		testcontainers.WithExposedPorts(ports...),
-		testcontainers.WithWaitStrategyAndDeadline(2*time.Minute, wait.ForLog("replica set is ready")),
-	)
-	testcontainers.CleanupContainer(t, ctr, testcontainers.StopTimeout(0))
-	if err != nil {
-		t.Fatalf("start mongodb replica set: %v", err)
+
+	rs := &mongoRS{}
+	var members bson.A
+	for i := range size {
+		opts := []testcontainers.ContainerCustomizer{
+			testcontainers.WithEntrypoint("bash", "-c", entrypoint, "--"),
+			testcontainers.WithCmdArgs("--replSet", rsName, "--keyFile", "/tmp/key"),
+		}
+		// Only the first member has the user, others get it with the initial
+		// sync: replica set can't be initiated if they already have data.
+		if i == 0 {
+			opts = append(opts,
+				mongodb.WithUsername("pbm"),
+				mongodb.WithPassword("pbm"),
+				// mongod is restarted after the user is created
+				testcontainers.WithWaitStrategyAndDeadline(2*time.Minute,
+					wait.ForLog("Waiting for connections").WithOccurrence(2),
+					wait.ForListeningPort(mongoPort),
+				),
+			)
+		}
+		ctr, err := mongodb.Run(ctx, mongoImage, opts...)
+		testcontainers.CleanupContainer(t, ctr, testcontainers.StopTimeout(0))
+		if err != nil {
+			t.Fatalf("start mongod %d: %v", i, err)
+		}
+		ip, err := ctr.ContainerIP(ctx)
+		if err != nil {
+			t.Fatalf("get IP of mongod %d: %v", i, err)
+		}
+
+		// Only the first member can become primary. Without an electable secondary,
+		// mongod refuses to shut down the primary unless it is forced.
+		priority := 0
+		if i == 0 {
+			priority = 1
+		}
+		rs.ctrs = append(rs.ctrs, ctr)
+		members = append(members, bson.M{"_id": i, "host": ip + ":27017", "priority": priority})
 	}
 
-	rs := &mongoRS{ctr: ctr}
-	for _, port := range ports {
-		endpoint, err := ctr.PortEndpoint(ctx, port, "")
-		if err != nil {
-			t.Fatalf("get endpoint for port %s: %v", port, err)
-		}
-		uri := "mongodb://" + endpoint
-		if auth {
-			uri = "mongodb://pbm:pbm@" + endpoint
-		}
-		node, err := connect.MongoConnect(ctx, uri, connect.Direct(true), connect.NoRS())
-		if err != nil {
-			t.Fatalf("connect to %s: %v", endpoint, err)
-		}
-		t.Cleanup(func() { _ = node.Disconnect(context.Background()) })
-		rs.nodes = append(rs.nodes, node)
+	primary := connectMongo(t, rs.ctrs[0], "pbm:pbm@")
+	err := primary.Database("admin").RunCommand(ctx, bson.D{
+		{"replSetInitiate", bson.M{
+			"_id":      rsName,
+			"members":  members,
+			"settings": bson.M{"electionTimeoutMillis": 2000}, // for faster start
+		}},
+	}).Err()
+	if err != nil {
+		t.Fatalf("initiate replica set: %v", err)
+	}
+	waitRSReady(t, primary)
+
+	rs.nodes = append(rs.nodes, primary)
+	for _, ctr := range rs.ctrs[1:] {
+		rs.nodes = append(rs.nodes, connectMongo(t, ctr, "pbm:pbm@"))
 	}
 
 	return rs
 }
 
-// waitDown waits until mongod of the i-th member releases its lock file.
+// waitRSReady waits until the replica set has the primary, and all other
+// members are secondaries.
+func waitRSReady(t *testing.T, m *mongo.Client) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	for {
+		var status struct {
+			Members []struct {
+				State string `bson:"stateStr"`
+			} `bson:"members"`
+		}
+		err := m.Database("admin").RunCommand(ctx, bson.D{{"replSetGetStatus", 1}}).Decode(&status)
+		if err != nil {
+			t.Fatalf("get replica set status: %v", err)
+		}
+
+		numMembers := make(map[string]int)
+		for _, member := range status.Members {
+			numMembers[member.State]++
+		}
+		if numMembers["PRIMARY"] == 1 && numMembers["SECONDARY"] == len(status.Members)-1 {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// connectMongo connects directly to mongod in the container.
+// userInfo is the "user:password@" part of the URI, empty without auth.
+func connectMongo(t *testing.T, ctr testcontainers.Container, userInfo string) *mongo.Client {
+	t.Helper()
+
+	endpoint, err := ctr.PortEndpoint(t.Context(), mongoPort, "")
+	if err != nil {
+		t.Fatalf("get endpoint: %v", err)
+	}
+	node, err := connect.MongoConnect(t.Context(), "mongodb://"+userInfo+endpoint, connect.Direct(true), connect.NoRS())
+	if err != nil {
+		t.Fatalf("connect to %s: %v", endpoint, err)
+	}
+	t.Cleanup(func() { _ = node.Disconnect(context.Background()) })
+
+	return node
+}
+
+// waitDown waits until mongod of the i-th member exits, which stops its container.
 func (rs *mongoRS) waitDown(ctx context.Context, i int) error {
 	for {
-		code, _, err := rs.ctr.Exec(ctx, []string{"test", "-s", fmt.Sprintf("/tmp/db%d/mongod.lock", i)})
+		state, err := rs.ctrs[i].State(ctx)
 		if err != nil {
-			return errors.Wrap(err, "check lock file")
+			return errors.Wrap(err, "get container state")
 		}
-		if code != 0 {
+		if !state.Running {
 			return nil
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// startMongoWithHostDBpath starts a standalone mongod with its dbpath mounted
+// from the host, so that the lock file can be checked by the test.
+// It returns mongod's dbpath and port on the host, and a connection to it.
+func startMongoWithHostDBpath(t *testing.T) (*mongoCfg, *mongo.Client) {
+	t.Helper()
+
+	const port = "27017/tcp"
+	ctx := t.Context()
+	dbpath := t.TempDir()
+
+	ctr, err := mongodb.Run(ctx, mongoImage,
+		// without auth, mongod accepts shutdown only from localhost
+		mongodb.WithUsername("pbm"),
+		mongodb.WithPassword("pbm"),
+		testcontainers.WithHostConfigModifier(func(hc *container.HostConfig) {
+			hc.Binds = append(hc.Binds, dbpath+":/data/db")
+		}),
+		// files within dbpath must be accessible to the test
+		testcontainers.WithConfigModifier(func(c *container.Config) {
+			c.User = fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+		}),
+		// mongod is restarted after the user is created
+		testcontainers.WithWaitStrategyAndDeadline(2*time.Minute,
+			wait.ForLog("Waiting for connections").WithOccurrence(2),
+			wait.ForListeningPort(port),
+		),
+	)
+	testcontainers.CleanupContainer(t, ctr, testcontainers.StopTimeout(0))
+	if err != nil {
+		t.Fatalf("start mongod: %v", err)
+	}
+
+	endpoint, err := ctr.PortEndpoint(ctx, port, "")
+	if err != nil {
+		t.Fatalf("get endpoint: %v", err)
+	}
+	node, err := connect.MongoConnect(ctx, "mongodb://pbm:pbm@"+endpoint, connect.Direct(true), connect.NoRS())
+	if err != nil {
+		t.Fatalf("connect to %s: %v", endpoint, err)
+	}
+	t.Cleanup(func() { _ = node.Disconnect(context.Background()) })
+
+	_, hostPort, err := net.SplitHostPort(endpoint)
+	if err != nil {
+		t.Fatalf("split endpoint %s: %v", endpoint, err)
+	}
+	tmpPort, err := strconv.Atoi(hostPort)
+	if err != nil {
+		t.Fatalf("parse port %s: %v", hostPort, err)
+	}
+	if lockFileSize(t, dbpath) == 0 {
+		t.Fatal("lock file of the running mongod is empty")
+	}
+
+	return &mongoCfg{dbpath: dbpath, tmpPort: tmpPort}, node
+}
+
+// lockFileSize returns size of the mongod lock file within dbpath.
+func lockFileSize(t *testing.T, dbpath string) int64 {
+	t.Helper()
+
+	f, err := os.Stat(filepath.Join(dbpath, mongofslock))
+	if err != nil {
+		t.Fatalf("stat lock file: %v", err)
+	}
+	return f.Size()
 }
 
 // writeLockFile replaces content of the mongod lock file within dbpath.
@@ -1177,4 +1799,44 @@ func getMongodConfig(mongodCfg string) (*topo.MongodOpts, error) {
 		return nil, errors.Wrap(err, "unable to unmarshal mongod config file")
 	}
 	return mOpts, nil
+}
+
+func TestWaitMgoFreePort(t *testing.T) {
+	t.Run("wait for the port a bit", func(t *testing.T) {
+		ln, err := net.Listen("tcp", ":0")
+		if err != nil {
+			t.Fatalf("failed to bind port: %v", err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+
+		portUsed := 5 * time.Second
+		go func() {
+			time.Sleep(portUsed)
+			ln.Close()
+		}()
+
+		start := time.Now()
+		err = waitMgoFreePort(port)
+		duration := time.Since(start)
+
+		if err != nil {
+			t.Fatalf("error while waiting for the free port: %v", err)
+		}
+		if duration < portUsed-time.Second ||
+			duration > portUsed+2*time.Second {
+			t.Fatalf("wrong duration time, want~=%v, got=%v", portUsed, duration)
+		}
+	})
+
+	t.Run("sequential check", func(t *testing.T) {
+		var err error
+		for i := range 10 {
+			start := time.Now()
+			err = waitMgoFreePort(8088)
+			if err != nil {
+				t.Fatalf("free port err: %v", err)
+			}
+			t.Logf("finish %d round, with duration %s", i+1, time.Since(start))
+		}
+	})
 }
