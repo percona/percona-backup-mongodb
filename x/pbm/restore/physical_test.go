@@ -636,6 +636,51 @@ func TestResolveBcpFiles(t *testing.T) {
 	})
 }
 
+func TestDstName(t *testing.T) {
+	t.Run("inside dbpath", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, srcDBpath, want string
+		}{
+			{name: "a.wt", want: "a.wt"},
+			{name: "db/a.wt", want: "db/a.wt"},
+			{name: "..a.wt", want: "..a.wt"},
+			{name: "/data/db/a.wt", srcDBpath: "/data/db/", want: "a.wt"},
+			{name: "/data/db/a.wt", srcDBpath: "/data/db", want: "a.wt"},
+			{name: "/data/db/a.wt", want: "data/db/a.wt"},
+		} {
+			t.Run(tc.name+" without "+tc.srcDBpath, func(t *testing.T) {
+				got, err := dstName(tc.name, tc.srcDBpath)
+				if err != nil {
+					t.Fatalf("dstName: %v", err)
+				}
+				if got != tc.want {
+					t.Errorf("dstName = %q, want %q", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("not inside dbpath", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, srcDBpath string
+		}{
+			{name: ""},
+			{name: "."},
+			{name: "db/.."},
+			{name: "../outside.wt"},
+			{name: "db/../../outside.wt"},
+			{name: "/../outside.wt"},
+			{name: "/data/db/../outside.wt", srcDBpath: "/data/db/"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got, err := dstName(tc.name, tc.srcDBpath); err == nil {
+					t.Errorf("dstName = %q, want error", got)
+				}
+			})
+		}
+	})
+}
+
 func TestResolveCfgParams(t *testing.T) {
 	const me = "rs1-node1:27017"
 	mCfg := &mongoCfg{nodeName: me}
@@ -1171,12 +1216,23 @@ func TestPlanCopyFiles(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			physSvc := &PhysSvc{}
-			got := physSvc.planCopyFiles(&mongoCfg{dbpath: dbpath}, &bcpData{files: tc.files}, rsName)
+			got, err := physSvc.planCopyFiles(&mongoCfg{dbpath: dbpath}, &bcpData{files: tc.files}, rsName)
+			if err != nil {
+				t.Fatalf("planCopyFiles: %v", err)
+			}
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("planCopyFiles = %+v, want %+v", got, tc.want)
 			}
 		})
 	}
+
+	t.Run("file name outside of dbpath", func(t *testing.T) {
+		physSvc := &PhysSvc{}
+		bData := &bcpData{files: []files{{BcpName: "bcp", Cmpr: none, Data: []backup.File{f("../outside.wt", 0, 0, 10)}}}}
+		if got, err := physSvc.planCopyFiles(&mongoCfg{dbpath: dbpath}, bData, rsName); err == nil {
+			t.Errorf("planCopyFiles = %+v, want error", got)
+		}
+	})
 }
 
 func TestCopyFiles(t *testing.T) {

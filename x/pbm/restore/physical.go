@@ -974,6 +974,18 @@ func (r *PhysSvc) resolveBcpFiles(
 	return bcpFiles, bcpSizeRS, nil
 }
 
+// dstName returns the backup file name relative to the target dbpath.
+// Names that point to dbpath itself or outside of it are rejected.
+func dstName(name, srcDBpath string) (string, error) {
+	// srcDBpath is cut from the name if there is any (see PBM-1058).
+	// a leading slash without a known prefix is still relative to dbpath
+	rel := strings.TrimLeft(strings.TrimPrefix(name, srcDBpath), "/")
+	if !filepath.IsLocal(rel) || filepath.Clean(rel) == "." {
+		return "", errors.Errorf("file name %q is not inside dbpath", name)
+	}
+	return rel, nil
+}
+
 // Checks if dbpath exists in the file name (affected by PBM-1058) and
 // returns it.
 // We suppose that "journal" will always be present in the backup and it is
@@ -1262,7 +1274,7 @@ type copyOp struct {
 // planCopyFiles walks bData.files in restore order (base -> target) and groups
 // every copy operation by its destination file. The grouping is what makes
 // parallel copying safe, across jobs the destinations differ so they don't race.
-func (r *PhysSvc) planCopyFiles(mCfg *mongoCfg, bData *bcpData, setName string) []copyFileJob {
+func (r *PhysSvc) planCopyFiles(mCfg *mongoCfg, bData *bcpData, setName string) ([]copyFileJob, error) {
 	var jobs []copyFileJob
 	idxByDst := make(map[string]int)
 
@@ -1283,9 +1295,9 @@ func (r *PhysSvc) planCopyFiles(mCfg *mongoCfg, bData *bcpData, setName string) 
 		for _, f := range set.Data {
 			src := filepath.Join(set.BcpName, setName, f.Path(set.Cmpr))
 			// cut dbpath from destination if there is any (see PBM-1058)
-			fname := f.Name
-			if set.dbpath != "" {
-				fname = strings.TrimPrefix(fname, set.dbpath)
+			fname, err := dstName(f.Name, set.dbpath)
+			if err != nil {
+				return nil, err
 			}
 			dst := filepath.Join(mCfg.dbpath, fname)
 
@@ -1299,7 +1311,7 @@ func (r *PhysSvc) planCopyFiles(mCfg *mongoCfg, bData *bcpData, setName string) 
 		}
 	}
 
-	return jobs
+	return jobs, nil
 }
 
 func (r *PhysSvc) copyFiles(
@@ -1311,7 +1323,10 @@ func (r *PhysSvc) copyFiles(
 	bData *bcpData,
 ) error {
 	setName := MakeReverseRSMapFunc(rCfg.rsMap)(mCfg.setName)
-	jobs := r.planCopyFiles(mCfg, bData, setName)
+	jobs, err := r.planCopyFiles(mCfg, bData, setName)
+	if err != nil {
+		return errors.Wrap(err, "plan copy")
+	}
 
 	numWorkers := rCfg.numParallelFiles
 	if numWorkers > 1 {

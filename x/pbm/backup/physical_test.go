@@ -162,8 +162,8 @@ func TestInitMeta(t *testing.T) {
 	repo := newTestRepo(t)
 	physSvc := &PhysSvc{repo: repo}
 
-	err := physSvc.initMeta(
-		t.Context(), "bcp", compress.CompressionTypeS2, topo.BalancerModeOn, 100, "8.0.34-15", "7.0")
+	err := physSvc.initMeta(t.Context(), "bcp", compress.CompressionTypeS2,
+		topo.BalancerModeOn, 100, "8.0.34-15", "7.0")
 	if err != nil {
 		t.Fatalf("initMeta: %v", err)
 	}
