@@ -114,6 +114,7 @@ func resolveForBackup(members []status.AgentInfo, prio config.Priority) ([]strin
 // cluster to run the restore.
 // It also returns restore leader as the second parameter.
 func (s *Scheduler) ResolveAgentsForRestore() ([]string, string, error) {
+	// todo: add additional check here, about covered nodes and arbiters
 	return resolveForRestore(s.statusSvc.GetAllMembers())
 }
 

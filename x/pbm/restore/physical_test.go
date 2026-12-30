@@ -163,6 +163,13 @@ func TestCheckReplsets(t *testing.T) {
 			cluster: []string{"cfg", "target"},
 			wantErr: "no data in the backup for the replica sets: target",
 		},
+		{
+			name:    "two replica sets mapped to the same one",
+			bcp:     []string{"cfg", "rs0"},
+			cluster: []string{"cfg", "rs0", "rs1"},
+			rsMap:   map[string]string{"rs0": "rs1"},
+			wantErr: "the cluster has 3 replica sets, but the backup has 2",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bcp := &backup.BackupMeta{}
@@ -1052,7 +1059,7 @@ func TestStartMongo(t *testing.T) {
 		}
 	})
 
-	//todo: add other tests for startMongo
+	// todo: add other tests for startMongo
 }
 
 func TestRestoreData(t *testing.T) {

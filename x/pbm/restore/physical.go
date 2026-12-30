@@ -248,17 +248,20 @@ func checkBackup(bcp *backup.BackupMeta) error {
 
 // checkReplsets verifies that the backup and the cluster have the same replica sets.
 func checkReplsets(bcp *backup.BackupMeta, members []status.AgentInfo, rsMap map[string]string) error {
-	mapRevRS := MakeReverseRSMapFunc(rsMap)
-	cluster := make(map[string]bool) // names as they are in the backup
-	var notInBackup []string
+	mongoRSNames := make(map[string]bool)
 	for _, m := range members {
-		setName := m.MongoInfo.SetName
-		if setName == "" || cluster[mapRevRS(setName)] {
-			continue
+		if m.MongoInfo.SetName != "" {
+			mongoRSNames[m.MongoInfo.SetName] = true
 		}
-		cluster[mapRevRS(setName)] = true
-		if getRS(bcp, mapRevRS(setName)) == nil {
-			notInBackup = append(notInBackup, setName)
+	}
+
+	mapRevRS := MakeReverseRSMapFunc(rsMap)
+	mappedRSNames := make(map[string]bool)
+	var notInBackup []string
+	for name := range mongoRSNames {
+		mappedRSNames[mapRevRS(name)] = true
+		if getRS(bcp, mapRevRS(name)) == nil {
+			notInBackup = append(notInBackup, name)
 		}
 	}
 	if len(notInBackup) > 0 {
@@ -268,13 +271,19 @@ func checkReplsets(bcp *backup.BackupMeta, members []status.AgentInfo, rsMap map
 
 	var notInCluster []string
 	for _, rs := range bcp.Replsets {
-		if !cluster[rs.Name] {
+		if !mappedRSNames[rs.Name] {
 			notInCluster = append(notInCluster, rs.Name)
 		}
 	}
 	if len(notInCluster) > 0 {
 		slices.Sort(notInCluster)
 		return errors.Errorf("replica sets from the backup are not in the cluster: %s", strings.Join(notInCluster, ", "))
+	}
+
+	// rsMap can map two replica sets from the cluster to the same one in the backup
+	if len(mongoRSNames) != len(bcp.Replsets) {
+		return errors.Errorf("the cluster has %d replica sets, but the backup has %d",
+			len(mongoRSNames), len(bcp.Replsets))
 	}
 
 	return nil
@@ -419,6 +428,7 @@ func (r *PhysSvc) Run(
 		}
 	}()
 
+	// todo: add support for the profiles
 	cfg, err := r.configSvc.Get(ctx, "")
 	if err != nil {
 		return errors.Wrap(err, "get pbm config")
@@ -1591,7 +1601,7 @@ func (r *PhysSvc) resetRS(
 			return errors.Wrap(err, "update config.shards")
 		}
 
-		// skip for now, not necessary
+		// todo: enable this together with remapping feature
 		// if len(sMap) != 0 {
 		// 	r.lg.Debug("updating router config")
 		// 	if err := updateRouterTables(ctx, connect.UnsafeClient(c), sMap); err != nil {
