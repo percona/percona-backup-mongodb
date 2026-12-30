@@ -235,6 +235,88 @@ func (b *Barrier) Advance(ctx context.Context, phase Phase) error {
 	}
 }
 
+// AdvanceUntilEnd publishes that this agent has reached phase, which has to be
+// the last one, then blocks until every other member has reached it or left.
+// Unlike with Advance, a lost member is not an error: the number of lost
+// members is returned.
+func (b *Barrier) AdvanceUntilEnd(ctx context.Context, phase Phase) (int, error) {
+	target := len(b.phases) - 1
+	if last := b.phases[target]; phase != last {
+		return 0, errors.Errorf("phase %q is not the last one, %q is", phase, last)
+	}
+	if target <= b.reached {
+		return 0, errors.Errorf("phase %q is already reached", phase)
+	}
+	cli := b.sess.Client()
+
+	if _, err := cli.Put(ctx, b.key(), string(phase), clientv3.WithLease(b.sess.Lease())); err != nil {
+		return 0, errors.Wrapf(err, "announce phase %q", phase)
+	}
+	b.reached = target
+
+	// snapshot the group and watch all since then
+	resp, err := cli.Get(ctx, b.prefix, clientv3.WithPrefix())
+	if err != nil {
+		return 0, errors.Wrapf(err, "get group state under %q", b.prefix)
+	}
+	state := make(map[string]int, b.size)
+	for _, kv := range resp.Kvs {
+		state[b.memberID(string(kv.Key))] = b.rankOf(string(kv.Value))
+	}
+
+	lost := 0
+	var joinExpired <-chan time.Time
+	if b.joined {
+		// everyone was here before, so whoever is missing has left before we looked
+		lost = max(0, b.size-len(state))
+	} else {
+		joinExpired = time.After(b.joinTimeout)
+	}
+	if b.countReached(state, target)+lost >= b.size {
+		return lost, nil
+	}
+
+	wch := cli.Watch(ctx, b.prefix, clientv3.WithPrefix(), clientv3.WithRev(resp.Header.Revision+1))
+	for {
+		select {
+		case <-ctx.Done():
+			return lost, ctx.Err()
+		case <-b.sess.Done():
+			return lost, ErrSelfLost
+		case <-joinExpired:
+			return lost, errors.Wrapf(ErrJoinTimeout, "%d of %d members reached %q in %s",
+				b.countReached(state, target), b.size, phase, b.joinTimeout)
+		case wr, ok := <-wch:
+			if !ok {
+				return lost, errors.New("watch channel closed")
+			}
+			if err := wr.Err(); err != nil {
+				return lost, errors.Wrapf(err, "watch prefix %q", b.prefix)
+			}
+			for _, ev := range wr.Events {
+				key := string(ev.Kv.Key)
+				id := b.memberID(key)
+				switch ev.Type {
+				case clientv3.EventTypePut:
+					state[id] = b.rankOf(string(ev.Kv.Value))
+				case clientv3.EventTypeDelete:
+					if key == b.key() {
+						return lost, ErrSelfLost
+					}
+					// a member that reached the last phase is finished, so it's free to leave
+					if state[id] < target {
+						delete(state, id)
+						lost++
+					}
+				}
+			}
+			if b.countReached(state, target)+lost >= b.size {
+				return lost, nil
+			}
+		}
+	}
+}
+
 // AdvanceWithLog calls Advance and logs phase timing.
 // It returns the time the phase was reached,
 // which callers pass as phaseStartTime for the next phase.
@@ -270,6 +352,44 @@ func (b *Barrier) AdvanceWithLog(
 	}
 
 	return now, nil
+}
+
+// AdvanceUntilEndWithLog calls AdvanceUntilEnd and logs phase timing.
+// It returns the number of lost members.
+func (b *Barrier) AdvanceUntilEndWithLog(
+	ctx context.Context,
+	lg *zap.Logger,
+	phase Phase,
+	isSharded bool,
+	phaseStartTime time.Time,
+) (int, error) {
+	workingD := time.Since(phaseStartTime)
+	lg = lg.With(zap.String("phase", string(phase)))
+	if isSharded {
+		lg.Info("advancing to phase, waiting for the group")
+	} else {
+		lg.Info("advancing to phase")
+	}
+
+	lost, err := b.AdvanceUntilEnd(ctx, phase)
+	if err != nil {
+		return lost, errors.Wrapf(err, "advance to %q", phase)
+	}
+	if lost > 0 {
+		lg.Warn("some members didn't reach the phase", zap.Int("lost", lost), zap.Int("size", b.size))
+	}
+
+	phaseD := time.Since(phaseStartTime)
+	if isSharded {
+		lg.Info("phase reached",
+			zap.Duration("working", workingD),
+			zap.Duration("waiting", phaseD-workingD),
+			zap.Duration("total", phaseD))
+	} else {
+		lg.Info("phase reached", zap.Duration("total", phaseD))
+	}
+
+	return lost, nil
 }
 
 // allReached checks if all agents reached the target phase.

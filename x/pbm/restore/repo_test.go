@@ -585,7 +585,7 @@ func TestUpdateRSMeta(t *testing.T) {
 	})
 }
 
-func TestSetFinishTime(t *testing.T) {
+func TestSetFinishedStatus(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("records the finish time and marks the restore done", func(t *testing.T) {
@@ -595,8 +595,8 @@ func TestSetFinishTime(t *testing.T) {
 			t.Fatalf("Insert: %v", err)
 		}
 
-		if err := repo.SetFinishTime(ctx, "rst", 1234); err != nil {
-			t.Fatalf("SetFinishTime: %v", err)
+		if err := repo.SetFinishedStatus(ctx, "rst", 1234, nil); err != nil {
+			t.Fatalf("SetFinishedStatus: %v", err)
 		}
 
 		got, err := repo.Get(ctx, "rst")
@@ -624,8 +624,8 @@ func TestSetFinishTime(t *testing.T) {
 			t.Fatalf("UpdateRSMeta: %v", err)
 		}
 
-		if err := repo.SetFinishTime(ctx, "rst", 1234); err != nil {
-			t.Fatalf("SetFinishTime: %v", err)
+		if err := repo.SetFinishedStatus(ctx, "rst", 1234, nil); err != nil {
+			t.Fatalf("SetFinishedStatus: %v", err)
 		}
 
 		got, err := repo.Get(ctx, "rst")
@@ -643,9 +643,75 @@ func TestSetFinishTime(t *testing.T) {
 	t.Run("reports an unknown restore", func(t *testing.T) {
 		repo := newTestRepo(t)
 
-		err := repo.SetFinishTime(ctx, "ghost", 1234)
+		err := repo.SetFinishedStatus(ctx, "ghost", 1234, nil)
 		if !errors.Is(err, ErrNotFound) {
 			t.Errorf("err = %v, want %v", err, ErrNotFound)
+		}
+	})
+
+	t.Run("only incomplete replsets are marked", func(t *testing.T) {
+		repo := newTestRepo(t)
+		if err := repo.Insert(t.Context(), testMeta("rst")); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+		// rs0 is restored, a node of rs1 died, a node of rs2 failed and saved its error
+		for _, rs := range []*RestoreReplset{
+			{
+				Name:   "rs0",
+				Status: StatusDone,
+				Nodes:  []RestoreNode{{Name: "rs0-1", Status: StatusDone}, {Name: "rs0-2", Status: StatusDone}},
+			},
+			{
+				Name:   "rs1",
+				Status: StatusDone,
+				Nodes:  []RestoreNode{{Name: "rs1-1", Status: StatusDone}, {Name: "rs1-2", Status: StatusInProgress}},
+			},
+			{
+				Name:   "rs2",
+				Status: StatusError,
+				Error:  "boom",
+				Nodes:  []RestoreNode{{Name: "rs2-1", Status: StatusDone}, {Name: "rs2-2", Status: StatusError}},
+			},
+		} {
+			if err := repo.UpdateRSMeta(t.Context(), "rst", rs); err != nil {
+				t.Fatalf("UpdateRSMeta %s: %v", rs.Name, err)
+			}
+		}
+
+		if err := repo.SetFinishedStatus(t.Context(), "rst", 1234, errors.New("2 of 6 agents failed")); err != nil {
+			t.Fatalf("SetFinishedStatus: %v", err)
+		}
+
+		got, err := repo.Get(t.Context(), "rst")
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if got.Status != StatusError || got.Error != "2 of 6 agents failed" {
+			t.Errorf("restore status, error = (%q, %q), want (%q, %q)",
+				got.Status, got.Error, StatusError, "2 of 6 agents failed")
+		}
+		if got.FinishTime != 1234 {
+			t.Errorf("FinishTime = %d, want 1234", got.FinishTime)
+		}
+		want := []struct {
+			status Status
+			err    string
+		}{
+			{StatusDone, ""},
+			{StatusError, "2 of 6 agents failed"},
+			{StatusError, "boom"},
+		}
+		if len(got.Replsets) != len(want) {
+			t.Fatalf("got %d replsets, want %d", len(got.Replsets), len(want))
+		}
+		for i, rs := range got.Replsets {
+			if rs.Status != want[i].status || rs.Error != want[i].err {
+				t.Errorf("%s status, error = (%q, %q), want (%q, %q)",
+					rs.Name, rs.Status, rs.Error, want[i].status, want[i].err)
+			}
+			if rs.Nodes[0].Status != StatusDone {
+				t.Errorf("%s status = %q, want %q", rs.Nodes[0].Name, rs.Nodes[0].Status, StatusDone)
+			}
 		}
 	})
 }
@@ -884,6 +950,27 @@ func TestSetRSError(t *testing.T) {
 
 func TestSetRSDone(t *testing.T) {
 	ctx := context.Background()
+
+	t.Run("keeps the error status", func(t *testing.T) {
+		repo := newTestRepo(t)
+		insertWithNodes(t, repo, "rst", "rs0", "rs0-1")
+		if err := repo.SetRSError(ctx, "rst", "rs0", errors.New("boom")); err != nil {
+			t.Fatalf("SetRSError: %v", err)
+		}
+
+		if err := repo.SetRSDone(ctx, "rst", "rs0"); err != nil {
+			t.Fatalf("SetRSDone: %v", err)
+		}
+
+		got, err := repo.Get(ctx, "rst")
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if got.Replsets[0].Status != StatusError || got.Replsets[0].Error != "boom" {
+			t.Errorf("status, error = (%q, %q), want (%q, %q)",
+				got.Replsets[0].Status, got.Replsets[0].Error, StatusError, "boom")
+		}
+	})
 
 	t.Run("moves the section to done", func(t *testing.T) {
 		repo := newTestRepo(t)

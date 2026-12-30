@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"math/rand/v2"
+	"slices"
 	"time"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -141,12 +142,32 @@ func (r *Repo) UpdateRSMeta(ctx context.Context, name string, rs *RestoreReplset
 	return err
 }
 
-// SetFinishTime records when the restore ended and set done status.
+// SetFinishedStatus records when and how the restore ended.
+// Without a cause the restore is done. Otherwise the cause is set as the error
+// on the restore and on every replica set that has a node which isn't done.
+// An error that a replica set already has is kept.
 // It returns ErrNotFound if no such restore exists.
-func (r *Repo) SetFinishTime(ctx context.Context, name string, ts int64) error {
+func (r *Repo) SetFinishedStatus(ctx context.Context, name string, ts int64, cause error) error {
 	_, err := r.modify(ctx, name, func(meta *RestoreMeta) error {
 		meta.FinishTime = ts
-		meta.Status = StatusDone
+		if cause == nil {
+			meta.Status = StatusDone
+			return nil
+		}
+
+		meta.Error = cause.Error()
+		meta.Status = StatusError
+		for i := range meta.Replsets {
+			rs := &meta.Replsets[i]
+			hasFailed := slices.ContainsFunc(rs.Nodes, func(n RestoreNode) bool {
+				return n.Status != StatusDone
+			})
+			if hasFailed && rs.Status != StatusError {
+				rs.Error = cause.Error()
+				rs.Status = StatusError
+			}
+		}
+
 		return nil
 	})
 
@@ -200,6 +221,7 @@ func (r *Repo) SetRSError(ctx context.Context, name, rsName string, cause error)
 }
 
 // SetRSDone moves the rsName section to the done status.
+// The error status is kept, because some other node of the RS has failed.
 // It returns ErrNotFound if no such restore exists and ErrRSNotFound if RS doesn't exist.
 func (r *Repo) SetRSDone(ctx context.Context, name, rsName string) error {
 	if rsName == "" {
@@ -209,7 +231,9 @@ func (r *Repo) SetRSDone(ctx context.Context, name, rsName string) error {
 	_, err := r.modify(ctx, name, func(meta *RestoreMeta) error {
 		for i := range meta.Replsets {
 			if meta.Replsets[i].Name == rsName {
-				meta.Replsets[i].Status = StatusDone
+				if meta.Replsets[i].Status != StatusError {
+					meta.Replsets[i].Status = StatusDone
+				}
 				return nil
 			}
 		}

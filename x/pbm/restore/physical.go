@@ -390,8 +390,9 @@ func (r *PhysSvc) Run(
 			return errors.Wrap(err, "add rs meta")
 		}
 	}
+	nodeDone := false // once set, the defers (x2) below don't save the error status in meta
 	defer func() {
-		if err != nil {
+		if err != nil && !nodeDone {
 			r.saveRSError(lg, name, agent.MongoInfo.SetName, err)
 		}
 	}()
@@ -413,7 +414,7 @@ func (r *PhysSvc) Run(
 		return errors.Wrap(err, "add node meta")
 	}
 	defer func() {
-		if err != nil {
+		if err != nil && !nodeDone {
 			r.saveNodeError(lg, name, agent.MongoInfo.SetName, agent.MongoInfo.Me, err)
 		}
 	}()
@@ -486,6 +487,7 @@ func (r *PhysSvc) Run(
 	if err = r.restoreData(ctx, lg, stg, mCfg, rCfg, bData); err != nil {
 		return err
 	}
+	nodeDone = true
 	lg.Info("restore on node succeed")
 	// The node at this stage was restored successfully, so we shouldn't
 	// clean up dbPath nor write error status for the node whatever happens
@@ -501,21 +503,28 @@ func (r *PhysSvc) Run(
 		}
 	}
 
-	_, err = b.AdvanceWithLog(ctx, lg, PhaseDone, isSharded, pTS)
+	lost, err := b.AdvanceUntilEndWithLog(ctx, lg, PhaseDone, isSharded, pTS)
 	if err != nil {
-		return err
+		return errors.Wrap(err, "wait for all agents to finish")
 	}
 
 	finishTime := time.Now().UTC()
 	if isLeader {
-		if err = r.repo.SetFinishTime(ctx, name, finishTime.Unix()); err != nil {
-			return errors.Wrap(err, "set restore finish time")
+		var cause error
+		if lost > 0 {
+			cause = errors.Errorf("%d of %d agents failed", lost, groupSize)
+		}
+		if err = r.repo.SetFinishedStatus(ctx, name, finishTime.Unix(), cause); err != nil {
+			return errors.Wrap(err, "set restore finished status")
 		}
 		if err = r.writeMeta(ctx, lg, name, stg); err != nil {
 			return errors.Wrap(err, "write restore meta")
 		}
 	}
 
+	if lost > 0 {
+		lg.Warn("lost members during restore", zap.Int("lostMembers", lost))
+	}
 	lg.Info("restore finished",
 		zap.Time("start", startTime),
 		zap.Time("finish", finishTime),
