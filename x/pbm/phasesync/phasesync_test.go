@@ -141,6 +141,14 @@ func TestNew(t *testing.T) {
 		}
 	})
 
+	t.Run("join timeout falls back to the default", func(t *testing.T) {
+		b := newTestBarrier(t, testPrefix(t), "rs0", 1)
+
+		if b.joinTimeout != DefaultJoinTimeout {
+			t.Fatalf("join timeout: got %s, want %s", b.joinTimeout, DefaultJoinTimeout)
+		}
+	})
+
 	t.Run("rejects nil client", func(t *testing.T) {
 		if _, err := New(t.Context(), nil, valid); err == nil {
 			t.Fatal("New: got nil, want error")
@@ -369,6 +377,77 @@ func TestAdvanceMemberLost(t *testing.T) {
 		}
 	})
 
+	t.Run("member left between two phases", func(t *testing.T) {
+		tests := []struct {
+			name         string
+			arrivesFirst bool
+		}{
+			{name: "peer arrived first at the previous phase", arrivesFirst: true},
+			{name: "peer arrived last at the previous phase", arrivesFirst: false},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				prefix := testPrefix(t)
+				b := newTestBarrier(t, prefix, "rs0", 2)
+				quitter := newBarrier(t, prefix, "rs1", 2)
+
+				first, last := quitter, b
+				if tt.arrivesFirst {
+					first, last = b, quitter
+				}
+				firstReleased := advanceAsync(t, first, "preparing")
+				// let it find the group incomplete and start watching
+				select {
+				case err := <-firstReleased:
+					t.Fatalf("Advance returned before the group was complete: %v", err)
+				case <-time.After(waitTimeout):
+				}
+				lastReleased := advanceAsync(t, last, "preparing")
+				mustRelease(t, firstReleased, "Advance(preparing) of the first member")
+				mustRelease(t, lastReleased, "Advance(preparing) of the last member")
+
+				// Nobody watches at this point, so the peer can only find out from the
+				// missing record.
+				if err := quitter.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+
+				select {
+				case err := <-advanceAsync(t, b, "starting"):
+					if !errors.Is(err, ErrMemberLost) {
+						t.Fatalf("Advance: got %v, want ErrMemberLost", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("Advance did not report the lost member")
+				}
+			})
+		}
+	})
+
+	// The first phase was given up before the group was complete, so the missing
+	// member may still be booting.
+	t.Run("member is waited for if the group was never complete", func(t *testing.T) {
+		prefix := testPrefix(t)
+		b := newTestBarrier(t, prefix, "rs0", 2)
+
+		ctx, cancel := context.WithTimeout(t.Context(), waitTimeout)
+		defer cancel()
+		if err := b.Advance(ctx, "preparing"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Advance: got %v, want context.DeadlineExceeded", err)
+		}
+
+		released := advanceAsync(t, b, "starting")
+		select {
+		case err := <-released:
+			t.Fatalf("Advance returned for a member that never started: %v", err)
+		case <-time.After(waitTimeout):
+		}
+
+		joinMember(t, prefix, "rs1", "starting")
+
+		mustRelease(t, released, "Advance")
+	})
+
 	// Clearing a barrier is no license to leave: the member is still needed for
 	// the phases after it, and its key is gone for good.
 	t.Run("member dies after clearing this barrier", func(t *testing.T) {
@@ -414,6 +493,46 @@ func TestAdvanceMemberLost(t *testing.T) {
 		joinMember(t, prefix, "rs1", "preparing")
 
 		mustRelease(t, released, "Advance")
+	})
+}
+
+func TestAdvanceJoinTimeout(t *testing.T) {
+	t.Run("member that never joins is given up on", func(t *testing.T) {
+		prefix := testPrefix(t)
+		b := newTestBarrier(t, prefix, "rs0", 3)
+		b.joinTimeout = waitTimeout
+		joinMember(t, prefix, "rs1", "preparing")
+
+		select {
+		case err := <-advanceAsync(t, b, "preparing"):
+			if !errors.Is(err, ErrJoinTimeout) {
+				t.Fatalf("Advance: got %v, want ErrJoinTimeout", err)
+			}
+			if !strings.Contains(err.Error(), "2 of 3 members") {
+				t.Fatalf("Advance: got %q, want the number of members in it", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Advance did not give up on the missing member")
+		}
+	})
+
+	t.Run("later phases are not limited", func(t *testing.T) {
+		prefix := testPrefix(t)
+		b := newTestBarrier(t, prefix, "rs0", 2)
+		b.joinTimeout = waitTimeout
+		lease := joinMember(t, prefix, "rs1", "preparing")
+
+		mustRelease(t, advanceAsync(t, b, "preparing"), "Advance(preparing)")
+
+		released := advanceAsync(t, b, "starting")
+		select {
+		case err := <-released:
+			t.Fatalf("Advance returned while the member was still working: %v", err)
+		case <-time.After(3 * waitTimeout):
+		}
+
+		announce(t, prefix, "rs1", "starting", lease)
+		mustRelease(t, released, "Advance(starting)")
 	})
 }
 

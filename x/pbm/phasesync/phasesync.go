@@ -16,12 +16,17 @@ import (
 )
 
 var (
-	ErrMemberLost = errors.New("member lost")
-	ErrSelfLost   = errors.New("own session expired")
+	ErrMemberLost  = errors.New("member lost")
+	ErrSelfLost    = errors.New("own session expired")
+	ErrJoinTimeout = errors.New("timeout waiting for members to join init phase")
 )
 
 // DefaultTTL is how long after a member stops renewing its lease it is declared lost.
 const DefaultTTL = 10 * time.Second
+
+// todo: expose this as config param
+// DefaultJoinTimeout is how long a member waits on the first phase for the whole group to join.
+const DefaultJoinTimeout = 10 * time.Minute
 
 type Phase string
 
@@ -40,6 +45,9 @@ type Barrier struct {
 	phases  []Phase
 	rank    map[Phase]int
 	reached int
+	// joinTimeout limits the waiting while joined is false
+	joinTimeout time.Duration
+	joined      bool // the whole group has joined on the first phase
 }
 
 type Options struct {
@@ -53,6 +61,8 @@ type Options struct {
 	Phases []Phase
 	// TTL defaults to DefaultTTL
 	TTL time.Duration
+	// JoinTimeout defaults to DefaultJoinTimeout
+	JoinTimeout time.Duration
 }
 
 // New creates Barrier for specified opts.
@@ -75,9 +85,13 @@ func New(ctx context.Context, cli *clientv3.Client, opts Options) (*Barrier, err
 	if size == 0 {
 		size = 1
 	}
-	ttl := opts.TTL
-	if ttl < 3*time.Second {
-		ttl = DefaultTTL
+	ttl := DefaultTTL
+	if opts.TTL >= 3*time.Second {
+		ttl = opts.TTL
+	}
+	joinTimeout := DefaultJoinTimeout
+	if opts.JoinTimeout > 0 {
+		joinTimeout = opts.JoinTimeout
 	}
 
 	rank := make(map[Phase]int, len(opts.Phases))
@@ -95,13 +109,14 @@ func New(ctx context.Context, cli *clientv3.Client, opts Options) (*Barrier, err
 	}
 
 	b := &Barrier{
-		sess:    sess,
-		prefix:  withSlash(opts.Prefix),
-		id:      opts.ID,
-		size:    size,
-		phases:  opts.Phases,
-		rank:    rank,
-		reached: -1,
+		sess:        sess,
+		prefix:      withSlash(opts.Prefix),
+		id:          opts.ID,
+		size:        size,
+		phases:      opts.Phases,
+		rank:        rank,
+		reached:     -1,
+		joinTimeout: joinTimeout,
 	}
 
 	if _, err := cli.Put(ctx, b.key(), "", clientv3.WithLease(sess.Lease())); err != nil {
@@ -153,7 +168,20 @@ func (b *Barrier) Advance(ctx context.Context, phase Phase) error {
 		state[b.memberID(string(kv.Key))] = b.rankOf(string(kv.Value))
 	}
 	if b.allReached(state, target) {
+		b.joined = true
 		return nil
+	}
+	// Everyone was here before, so whoever is missing has left before we looked.
+	// The watch below would never report it.
+	if b.joined && len(state) < b.size {
+		return errors.Wrapf(ErrMemberLost, "%d of %d members present", len(state), b.size)
+	}
+
+	// A member that never joined leaves no event to watch for, so the waiting has to be limited.
+	// It stays nil, and never fires, once the group is complete.
+	var joinExpired <-chan time.Time
+	if !b.joined {
+		joinExpired = time.After(b.joinTimeout)
 	}
 
 	wch := cli.Watch(ctx, b.prefix, clientv3.WithPrefix(), clientv3.WithRev(resp.Header.Revision+1))
@@ -163,6 +191,9 @@ func (b *Barrier) Advance(ctx context.Context, phase Phase) error {
 			return ctx.Err()
 		case <-b.sess.Done():
 			return ErrSelfLost
+		case <-joinExpired:
+			return errors.Wrapf(ErrJoinTimeout, "%d of %d members reached %q in %s",
+				b.countReached(state, target), b.size, phase, b.joinTimeout)
 		case wr, ok := <-wch:
 			if !ok {
 				return errors.New("watch channel closed")
@@ -188,6 +219,7 @@ func (b *Barrier) Advance(ctx context.Context, phase Phase) error {
 				}
 			}
 			if b.allReached(state, target) {
+				b.joined = true
 				return nil
 			}
 		}
@@ -233,6 +265,11 @@ func (b *Barrier) AdvanceWithLog(
 
 // allReached checks if all agents reached the target phase.
 func (b *Barrier) allReached(state map[string]int, target int) bool {
+	return b.countReached(state, target) >= b.size
+}
+
+// countReached returns the number of agents that reached the target phase.
+func (b *Barrier) countReached(state map[string]int, target int) int {
 	n := 0
 	for _, r := range state {
 		// there should be >= because agent can still draining
@@ -242,7 +279,7 @@ func (b *Barrier) allReached(state map[string]int, target int) bool {
 		}
 	}
 
-	return n >= b.size
+	return n
 }
 
 func (b *Barrier) key() string { return b.prefix + b.id }
