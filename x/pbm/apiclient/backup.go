@@ -20,13 +20,13 @@ func (c *Client) ListBackups(ctx context.Context) ([]*backup.BackupMeta, error) 
 
 // StartBackup requests a new backup with opts via POST /backup and returns the
 // scheduled task. It returns as soon as the backup is delegated to the agents.
-func (c *Client) StartBackup(ctx context.Context, opts backup.Options) (*task.BackupTask, error) {
+func (c *Client) StartBackup(ctx context.Context, opts backup.Options) (*task.Task, error) {
 	body, err := json.Marshal(opts)
 	if err != nil {
 		return nil, errors.Wrap(err, "marshal backup options")
 	}
 
-	t := &task.BackupTask{}
+	t := &task.Task{}
 	if err := c.post(ctx, "/backup", body, t); err != nil {
 		return nil, err
 	}

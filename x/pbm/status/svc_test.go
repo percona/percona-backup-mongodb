@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/modules/mongodb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -17,6 +19,7 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/percona/percona-backup-mongodb/x/pbm/errors"
+	"github.com/percona/percona-backup-mongodb/x/pbm/version"
 )
 
 func TestApplyCachesAndRemovesMembers(t *testing.T) {
@@ -247,6 +250,127 @@ func TestMongoErrPropagates(t *testing.T) {
 	if self.Name != "self" || self.Role != RoleCtrl || !self.IsLeader || self.MongoInfo != wantMI {
 		t.Fatalf("cached self should keep name, role, leadership and identity: %+v", self)
 	}
+}
+
+func TestSetRstMode(t *testing.T) {
+	cli := newEtcdClient(t)
+	s, _ := newTestSvc(t, "self", RoleCtrl, 9000, NewRepo(cli))
+	// querying this mongod would block for the whole mongoInfoTimeout
+	nodeConn, err := mongo.Connect(options.Client().ApplyURI("mongodb://127.0.0.1:1"))
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = nodeConn.Disconnect(context.Background()) })
+	s.nodeConn = nodeConn
+	s.SetLeaderChecker(fakeLeadership(true))
+	s.mems["self"] = AgentInfo{MongoInfo: MongoInfo{SetName: "rs0", Me: "rs0-0:27017", IsPrimary: true}}
+
+	s.SetRstMode()
+	start := time.Now()
+	s.refreshLocal(t.Context())
+	if d := time.Since(start); d >= mongoInfoTimeout {
+		t.Errorf("refresh took %s, mongod was queried", d)
+	}
+
+	want := agentDoc{
+		Role:        RoleCtrl,
+		IsLeader:    true,
+		APIPort:     9000,
+		Version:     version.Current().Version,
+		RstMode:     true,
+		MongoInfo:   MongoInfo{SetName: "rs0", Me: "rs0-0:27017"},
+		AgentStatus: SubsysStatus{Err: "restore in progress"},
+	}
+	doc, rev := storedDoc(t, cli, "self")
+	if doc != want {
+		t.Errorf("stored doc = %+v, want %+v", doc, want)
+	}
+
+	peer, _ := newTestSvc(t, "peer", RoleWorker, 0, NewRepo(cli))
+	peer.apply(t.Context(), StatusEvent{Kind: MemberUpdate, Name: "self", Alive: true, Payload: encodeRev(rev)})
+	m, err := peer.GetMember("self")
+	if err != nil {
+		t.Fatalf("GetMember: %v", err)
+	}
+	if !m.RstMode {
+		t.Errorf("peer's member = %+v, want it in restore mode", m)
+	}
+}
+
+func TestUnsetRstMode(t *testing.T) {
+	cli := newEtcdClient(t)
+	s, _ := newTestSvc(t, "self", RoleWorker, 0, NewRepo(cli))
+	s.nodeConn = newUnreachableMongo(t)
+
+	s.SetRstMode()
+	s.refreshLocal(t.Context())
+	s.UnsetRstMode()
+	s.refreshLocal(t.Context())
+
+	doc, _ := storedDoc(t, cli, "self")
+	if doc.RstMode {
+		t.Error("restore mode is still on")
+	}
+	// mongod is queried again
+	if want := (SubsysStatus{Err: "mongod is not reachable"}); doc.AgentStatus != want {
+		t.Errorf("agent status = %+v, want %+v", doc.AgentStatus, want)
+	}
+}
+
+func TestRefreshLocal(t *testing.T) {
+	t.Run("restore starts while mongod is being read", func(t *testing.T) {
+		cli := newEtcdClient(t)
+		s, _ := newTestSvc(t, "self", RoleWorker, 0, NewRepo(cli))
+		// the read fails after 100ms, the mode is set before that
+		s.nodeConn = newUnreachableMongo(t)
+		time.AfterFunc(20*time.Millisecond, s.SetRstMode)
+
+		s.refreshLocal(t.Context())
+
+		doc, _ := storedDoc(t, cli, "self")
+		if want := (SubsysStatus{Err: "restore in progress"}); !doc.RstMode || doc.AgentStatus != want {
+			t.Errorf("stored doc = %+v, want restore mode with %+v", doc, want)
+		}
+	})
+}
+
+func TestLocalMongoInfo(t *testing.T) {
+	t.Run("agent without mongod", func(t *testing.T) {
+		s, _ := newTestSvc(t, "self", RoleWorker, 0, nil)
+
+		got, err := s.localMongoInfo(t.Context())
+		if err != nil {
+			t.Fatalf("localMongoInfo: %v", err)
+		}
+		if got != (MongoInfo{}) {
+			t.Errorf("mongo info = %+v, want empty", got)
+		}
+	})
+
+	t.Run("versions are available to all agents", func(t *testing.T) {
+		cli := newEtcdClient(t)
+		s, fp := newTestSvc(t, "self", RoleWorker, 0, NewRepo(cli))
+		s.nodeConn = startMongoRS(t)
+		want, err := version.GetMongoVersion(t.Context(), s.nodeConn)
+		if err != nil {
+			t.Fatalf("GetMongoVersion: %v", err)
+		}
+
+		s.refreshLocal(t.Context())
+		peer, _ := newTestSvc(t, "peer", RoleWorker, 0, NewRepo(cli))
+		peer.apply(t.Context(), StatusEvent{Kind: MemberUp, Name: "self", Alive: true, Payload: fp.last})
+
+		for _, svc := range []*Svc{s, peer} {
+			m, err := svc.GetMember("self")
+			if err != nil {
+				t.Fatalf("GetMember from %s: %v", svc.name, err)
+			}
+			if mi := m.MongoInfo; mi.SetName != "rs0" || mi.MongoVersion != want.VersionString || mi.FCV != "8.0" {
+				t.Errorf("mongo info from %s = %+v, want rs0 with version %s and FCV 8.0",
+					svc.name, mi, want.VersionString)
+			}
+		}
+	})
 }
 
 func TestLogMongoErr(t *testing.T) {
@@ -743,6 +867,29 @@ func newTestSvcWithLogger(lg *zap.Logger, name string, role Role, apiPort int, r
 	s.SetPublisher(fp)
 	s.SetRepo(repo)
 	return s, fp
+}
+
+// startMongoRS starts a single-node replica set in a container and returns
+// a direct connection to it.
+func startMongoRS(t *testing.T) *mongo.Client {
+	t.Helper()
+
+	ctr, err := mongodb.Run(t.Context(), "percona/percona-server-mongodb:8.0", mongodb.WithReplicaSet("rs0"))
+	testcontainers.CleanupContainer(t, ctr, testcontainers.StopTimeout(0))
+	if err != nil {
+		t.Fatalf("start mongod: %v", err)
+	}
+	endpoint, err := ctr.PortEndpoint(t.Context(), "27017/tcp", "")
+	if err != nil {
+		t.Fatalf("get endpoint: %v", err)
+	}
+	m, err := mongo.Connect(options.Client().ApplyURI("mongodb://" + endpoint).SetDirect(true))
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Disconnect(context.Background()) })
+
+	return m
 }
 
 // newUnreachableMongo returns a client for a closed port.

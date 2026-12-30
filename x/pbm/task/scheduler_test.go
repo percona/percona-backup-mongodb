@@ -192,3 +192,164 @@ func TestResolveForBackup(t *testing.T) {
 		}
 	})
 }
+
+func TestResolveForRestore(t *testing.T) {
+	t.Run("all nodes cases", func(t *testing.T) {
+		downArbiter := agent("rs0-a", "rs0", "h:4", status.MongoInfo{ArbiterOnly: true})
+		downArbiter.Alive = false
+
+		tests := []struct {
+			name       string
+			members    []status.AgentInfo
+			wantAgents []string
+			wantLeader string
+		}{
+			{
+				name: "every node of the replica set, led by primary",
+				members: []status.AgentInfo{
+					agent("rs0-h", "rs0", "h:3", hidden),
+					agent("rs0-p", "rs0", "h:1", primary),
+					agent("rs0-s", "rs0", "h:2", secondary),
+				},
+				wantAgents: []string{"rs0-h", "rs0-p", "rs0-s"},
+				wantLeader: "rs0-p",
+			},
+			{
+				name: "single node replica set",
+				members: []status.AgentInfo{
+					agent("rs0-p", "rs0", "h:1", primary),
+				},
+				wantAgents: []string{"rs0-p"},
+				wantLeader: "rs0-p",
+			},
+			{
+				name: "agent with no mongod attached skipped",
+				members: []status.AgentInfo{
+					agent("ctrl", "", "", status.MongoInfo{}),
+					agent("rs0-p", "rs0", "h:1", primary),
+				},
+				wantAgents: []string{"rs0-p"},
+				wantLeader: "rs0-p",
+			},
+			{
+				name: "arbiters skipped, even when down",
+				members: []status.AgentInfo{
+					downArbiter,
+					agent("rs0-b", "rs0", "h:5", status.MongoInfo{ArbiterOnly: true}),
+					agent("rs0-p", "rs0", "h:1", primary),
+					agent("rs0-s", "rs0", "h:2", secondary),
+				},
+				wantAgents: []string{"rs0-p", "rs0-s"},
+				wantLeader: "rs0-p",
+			},
+			{
+				name: "sharded cluster led by config server primary",
+				members: []status.AgentInfo{
+					agent("rs1-p", "rs1", "a:1", sharded(primary, false)),
+					agent("rs1-s", "rs1", "a:2", sharded(secondary, false)),
+					agent("cfg-a", "cfg", "c:1", sharded(secondary, true)),
+					agent("cfg-b", "cfg", "c:2", sharded(primary, true)),
+					agent("cfg-c", "cfg", "c:3", sharded(secondary, true)),
+					agent("rs0-p", "rs0", "b:1", sharded(primary, false)),
+				},
+				wantAgents: []string{"cfg-a", "cfg-b", "cfg-c", "rs0-p", "rs1-p", "rs1-s"},
+				wantLeader: "cfg-b",
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				agents, leader, err := resolveForRestore(tc.members)
+				if err != nil {
+					t.Fatalf("resolveForRestore() error: %v", err)
+				}
+				if !slices.Equal(agents, tc.wantAgents) {
+					t.Errorf("agents = %v, want %v", agents, tc.wantAgents)
+				}
+				if leader != tc.wantLeader {
+					t.Errorf("leader = %q, want %q", leader, tc.wantLeader)
+				}
+			})
+		}
+	})
+
+	t.Run("errors cases", func(t *testing.T) {
+		down := agent("rs0-s", "rs0", "h:2", secondary)
+		down.Alive = false
+
+		unhealthy := agent("rs0-s", "rs0", "h:2", secondary)
+		unhealthy.AgentStatus = status.SubsysStatus{Err: "mongo down"}
+
+		notLoaded := agent("rs0-s", "", "", status.MongoInfo{})
+		notLoaded.AgentStatus = status.SubsysStatus{Err: "agent info not loaded yet"}
+
+		tests := []struct {
+			name    string
+			members []status.AgentInfo
+		}{
+			{
+				name: "no members",
+			},
+			{
+				name:    "no mongod attached",
+				members: []status.AgentInfo{agent("ctrl", "", "", status.MongoInfo{})},
+			},
+			{
+				name: "one node down",
+				members: []status.AgentInfo{
+					agent("rs0-p", "rs0", "h:1", primary),
+					down,
+				},
+			},
+			{
+				name: "one node unhealthy",
+				members: []status.AgentInfo{
+					agent("rs0-p", "rs0", "h:1", primary),
+					unhealthy,
+				},
+			},
+			{
+				name: "one node with unknown replica set",
+				members: []status.AgentInfo{
+					agent("rs0-p", "rs0", "h:1", primary),
+					notLoaded,
+				},
+			},
+			{
+				name: "one node neither primary nor secondary",
+				members: []status.AgentInfo{
+					agent("rs0-p", "rs0", "h:1", primary),
+					agent("rs0-r", "rs0", "h:2", status.MongoInfo{}),
+				},
+			},
+			{
+				name: "arbiter only",
+				members: []status.AgentInfo{
+					agent("rs0-a", "rs0", "h:1", status.MongoInfo{ArbiterOnly: true}),
+				},
+			},
+			{
+				name: "shard without primary",
+				members: []status.AgentInfo{
+					agent("cfg-p", "cfg", "c:1", sharded(primary, true)),
+					agent("rs0-s", "rs0", "h:1", sharded(secondary, false)),
+				},
+			},
+			{
+				name: "sharded without config server",
+				members: []status.AgentInfo{
+					agent("rs0-p", "rs0", "h:1", sharded(primary, false)),
+				},
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				_, _, err := resolveForRestore(tc.members)
+				if !errors.Is(err, ErrNoAgents) {
+					t.Fatalf("resolveForRestore() error = %v, want %v", err, ErrNoAgents)
+				}
+			})
+		}
+	})
+}

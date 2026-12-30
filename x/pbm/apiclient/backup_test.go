@@ -35,7 +35,7 @@ func TestStartBackup(t *testing.T) {
 				t.Errorf("decode options: %v", err)
 			}
 			w.WriteHeader(http.StatusAccepted)
-			_ = json.NewEncoder(w).Encode(task.BackupTask{Name: "2026-04-14T14:07:00Z"})
+			_ = json.NewEncoder(w).Encode(task.Task{Name: "2026-04-14T14:07:00Z"})
 		}))
 		defer srv.Close()
 

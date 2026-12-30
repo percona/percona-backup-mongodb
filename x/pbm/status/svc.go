@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -60,6 +61,7 @@ type AgentInfo struct {
 	Version   string
 	IsLeader  bool
 	Alive     bool
+	RstMode   bool // physical restore is in progress, mongod is down on purpose
 	MongoInfo MongoInfo
 
 	AgentStatus SubsysStatus
@@ -68,16 +70,18 @@ type AgentInfo struct {
 }
 
 type MongoInfo struct {
-	SetName     string
-	Me          string
-	Sharded     bool
-	ConfigSvr   bool
-	IsPrimary   bool
-	Secondary   bool
-	Hidden      bool
-	Passive     bool
-	ArbiterOnly bool
-	Status      string
+	SetName      string
+	Me           string
+	Sharded      bool
+	ConfigSvr    bool
+	IsPrimary    bool
+	Secondary    bool
+	Hidden       bool
+	Passive      bool
+	ArbiterOnly  bool
+	MongoVersion string
+	FCV          string
+	Status       string
 }
 
 type SubsysStatus struct {
@@ -92,6 +96,7 @@ type agentDoc struct {
 	IsLeader    bool         `json:"isLeader"`
 	APIPort     int          `json:"apiPort"`
 	Version     string       `json:"version"`
+	RstMode     bool         `json:"rstMode"`
 	MongoInfo   MongoInfo    `json:"mongoInfo"`
 	AgentStatus SubsysStatus `json:"agentStatus"`
 }
@@ -103,6 +108,7 @@ func newAgentDoc(m AgentInfo) agentDoc {
 		IsLeader:    m.IsLeader,
 		APIPort:     m.APIPort,
 		Version:     m.Version,
+		RstMode:     m.RstMode,
 		MongoInfo:   m.MongoInfo,
 		AgentStatus: m.AgentStatus,
 	}
@@ -114,6 +120,7 @@ func (d *agentDoc) applyTo(m *AgentInfo) {
 	m.IsLeader = d.IsLeader
 	m.APIPort = d.APIPort
 	m.Version = d.Version
+	m.RstMode = d.RstMode
 	m.MongoInfo = d.MongoInfo
 	m.AgentStatus = d.AgentStatus
 }
@@ -145,6 +152,9 @@ type Svc struct {
 
 	// mongoFails counts consecutive failed reads of the local mongod, used to throttle logging
 	mongoFails int
+
+	// rstMode is on while the local node is being restored
+	rstMode atomic.Bool
 
 	mu   sync.RWMutex
 	mems clusterMembers
@@ -216,6 +226,19 @@ func (s *Svc) SetLeaderChecker(l LeaderChecker) {
 func (s *Svc) IsLeader() bool {
 	// it can be nil in case of worker-agent
 	return s.leader != nil && s.leader.IsLeader()
+}
+
+// SetRstMode turns the restore mode on. In that mode the service doesn't query
+// the local mongod and it reports that the restore is in progress.
+func (s *Svc) SetRstMode() {
+	s.rstMode.Store(true)
+	s.lg.Info("restore mode is on")
+}
+
+// UnsetRstMode turns the restore mode off, the local mongod is queried again.
+func (s *Svc) UnsetRstMode() {
+	s.rstMode.Store(false)
+	s.lg.Info("restore mode is off")
 }
 
 // Run drains membership events into the cache and periodically refreshes and
@@ -417,8 +440,15 @@ func (s *Svc) applySelf(ev StatusEvent) {
 // refreshLocal reads the local mongod, caches the local AgentInfo, and broadcasts
 // it to the cluster.
 func (s *Svc) refreshLocal(ctx context.Context) {
-	mi, mongoErr := s.localMongoInfo(ctx)
-	s.logMongoErr(mongoErr)
+	var mi MongoInfo
+	var mongoErr error
+	rstMode := s.rstMode.Load()
+	if !rstMode {
+		mi, mongoErr = s.localMongoInfo(ctx)
+		s.logMongoErr(mongoErr)
+		// the restore could have started during the read, so its result is outdated
+		rstMode = s.rstMode.Load()
+	}
 
 	isLeader := s.IsLeader()
 
@@ -431,7 +461,8 @@ func (s *Svc) refreshLocal(ctx context.Context) {
 	self.Version = version.Current().Version
 	self.IsLeader = isLeader
 	self.Alive = true
-	if mongoErr != nil {
+	self.RstMode = rstMode
+	if rstMode || mongoErr != nil {
 		// keep the last-known identity so the agent stays listed under its original replica set,
 		self.MongoInfo = MongoInfo{
 			SetName:   self.MongoInfo.SetName,
@@ -439,9 +470,15 @@ func (s *Svc) refreshLocal(ctx context.Context) {
 			Sharded:   self.MongoInfo.Sharded,
 			ConfigSvr: self.MongoInfo.ConfigSvr,
 		}
-		self.AgentStatus = SubsysStatus{Err: "mongod is not reachable"}
 	} else {
 		self.MongoInfo = mi
+	}
+	switch {
+	case rstMode:
+		self.AgentStatus = SubsysStatus{Err: "restore in progress"}
+	case mongoErr != nil:
+		self.AgentStatus = SubsysStatus{Err: "mongod is not reachable"}
+	default:
 		self.AgentStatus = SubsysStatus{OK: true}
 	}
 	s.mems[s.name] = self
@@ -506,17 +543,23 @@ func (s *Svc) localMongoInfo(ctx context.Context) (MongoInfo, error) {
 	if err != nil {
 		return MongoInfo{}, errors.Wrap(err, "get local node info")
 	}
+	mongoVer, fcv, err := version.GetServerVersions(ctx, s.nodeConn)
+	if err != nil {
+		return MongoInfo{}, errors.Wrap(err, "get local mongod version")
+	}
 
 	return MongoInfo{
-		SetName:     ni.SetName,
-		Me:          ni.Me,
-		Sharded:     ni.IsSharded(),
-		ConfigSvr:   ni.IsConfigSrv(),
-		IsPrimary:   ni.IsPrimary,
-		Secondary:   ni.Secondary,
-		Hidden:      ni.Hidden,
-		Passive:     ni.Passive,
-		ArbiterOnly: ni.ArbiterOnly,
+		SetName:      ni.SetName,
+		Me:           ni.Me,
+		Sharded:      ni.IsSharded(),
+		ConfigSvr:    ni.IsConfigSrv(),
+		IsPrimary:    ni.IsPrimary,
+		Secondary:    ni.Secondary,
+		Hidden:       ni.Hidden,
+		Passive:      ni.Passive,
+		ArbiterOnly:  ni.ArbiterOnly,
+		MongoVersion: mongoVer,
+		FCV:          fcv,
 	}, nil
 }
 

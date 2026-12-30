@@ -1,0 +1,246 @@
+{
+	"type": "physical",
+	"opid": "6b2c0a2042cb060807f7cf6e",
+	"name": "physical",
+	"shardRemap": {
+		"cfg": "config"
+	},
+	"replsets": [
+		{
+			"name": "rs2",
+			"start_ts": 1798048289,
+			"status": "done",
+			"size": 210984423,
+			"size_uncompressed": 210984423,
+			"last_transition_ts": 1798048294,
+			"first_write_ts": {
+				"T": 1798048281,
+				"I": 1
+			},
+			"last_write_ts": {
+				"T": 1798048281,
+				"I": 1
+			},
+			"node": "rs202:30202",
+			"conditions": [
+				{
+					"timestamp": 1798048289,
+					"status": "running"
+				},
+				{
+					"timestamp": 1798048294,
+					"status": "done"
+				}
+			],
+			"mongod_opts": {
+				"net": {
+					"bindIp": "*",
+					"port": 30202
+				},
+				"sharding": {
+					"clusterRole": "shardsvr"
+				},
+				"storage": {
+					"directoryPerDB": false,
+					"dbPath": "",
+					"wiredTiger": {
+						"engineConfig": {
+							"journalCompressor": "snappy",
+							"directoryForIndexes": false
+						},
+						"collectionConfig": {
+							"blockCompressor": "snappy"
+						},
+						"indexConfig": {
+							"prefixCompression": true
+						}
+					}
+				},
+				"security": {}
+			},
+			"pbm_version": "2.18.0",
+			"mongo_version": "8.0.32-14"
+		},
+		{
+			"name": "rs1",
+			"start_ts": 1798048289,
+			"status": "done",
+			"size": 211509967,
+			"size_uncompressed": 211509967,
+			"last_transition_ts": 1798048294,
+			"first_write_ts": {
+				"T": 1798048280,
+				"I": 1
+			},
+			"last_write_ts": {
+				"T": 1798048280,
+				"I": 1
+			},
+			"node": "rs102:30102",
+			"conditions": [
+				{
+					"timestamp": 1798048289,
+					"status": "running"
+				},
+				{
+					"timestamp": 1798048294,
+					"status": "done"
+				}
+			],
+			"mongod_opts": {
+				"net": {
+					"bindIp": "*",
+					"port": 30102
+				},
+				"sharding": {
+					"clusterRole": "shardsvr"
+				},
+				"storage": {
+					"directoryPerDB": false,
+					"dbPath": "",
+					"wiredTiger": {
+						"engineConfig": {
+							"journalCompressor": "snappy",
+							"directoryForIndexes": false
+						},
+						"collectionConfig": {
+							"blockCompressor": "snappy"
+						},
+						"indexConfig": {
+							"prefixCompression": true
+						}
+					}
+				},
+				"security": {}
+			},
+			"pbm_version": "2.18.0",
+			"mongo_version": "8.0.32-14"
+		},
+		{
+			"name": "cfg",
+			"start_ts": 1798048289,
+			"status": "done",
+			"size": 213366943,
+			"size_uncompressed": 213366943,
+			"iscs": true,
+			"last_transition_ts": 1798048294,
+			"first_write_ts": {
+				"T": 1798048290,
+				"I": 4
+			},
+			"last_write_ts": {
+				"T": 1798048290,
+				"I": 5
+			},
+			"node": "cfg01:30001",
+			"conditions": [
+				{
+					"timestamp": 1798048289,
+					"status": "running"
+				},
+				{
+					"timestamp": 1798048294,
+					"status": "done"
+				}
+			],
+			"mongod_opts": {
+				"net": {
+					"bindIp": "*",
+					"port": 30001
+				},
+				"sharding": {
+					"clusterRole": "configsvr"
+				},
+				"storage": {
+					"directoryPerDB": false,
+					"dbPath": "/data/db",
+					"wiredTiger": {
+						"engineConfig": {
+							"journalCompressor": "snappy",
+							"directoryForIndexes": false
+						},
+						"collectionConfig": {
+							"blockCompressor": "snappy"
+						},
+						"indexConfig": {
+							"prefixCompression": true
+						}
+					}
+				},
+				"security": {}
+			},
+			"pbm_version": "2.18.0",
+			"mongo_version": "8.0.32-14"
+		}
+	],
+	"compression": "none",
+	"store": {
+		"type": "filesystem",
+		"filesystem": {
+			"path": "/opt/backups/pbm"
+		}
+	},
+	"size": 635861333,
+	"size_uncompressed": 635861333,
+	"mongodb_version": "8.0.32-14",
+	"fcv": "8.0",
+	"start_ts": 1798048288,
+	"last_transition_ts": 1798048295,
+	"first_write_ts": {
+		"T": 1798048290,
+		"I": 4
+	},
+	"last_write_ts": {
+		"T": 1798048290,
+		"I": 5
+	},
+	"hb": {
+		"T": 1798048294,
+		"I": 7
+	},
+	"status": "done",
+	"conditions": [
+		{
+			"timestamp": 1798048288,
+			"status": "starting"
+		},
+		{
+			"timestamp": 1798048291,
+			"status": "running"
+		},
+		{
+			"timestamp": 1798048295,
+			"status": "done"
+		}
+	],
+	"n": [
+		{
+			"rs": "rs1",
+			"n": [
+				"rs102:30102",
+				"rs101:30101"
+			],
+			"ack": "rs102:30102"
+		},
+		{
+			"rs": "rs2",
+			"n": [
+				"rs202:30202",
+				"rs201:30201"
+			],
+			"ack": "rs202:30202"
+		},
+		{
+			"rs": "cfg",
+			"n": [
+				"cfg02:30002",
+				"cfg01:30001"
+			],
+			"ack": "cfg01:30001"
+		}
+	],
+	"pbm_version": "2.18.0",
+	"balancer": "full",
+	"start_time": 1798048288,
+	"finish_time": 1798048295
+}

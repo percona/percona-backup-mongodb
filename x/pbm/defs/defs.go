@@ -165,8 +165,7 @@ const (
 
 	ExternalRsMetaFile = "pbm.rsmeta.%s.json"
 
-	StorInitFile    = ".pbm.init"
-	PhysRestoresDir = ".pbm.restore"
+	StorInitFile = ".pbm.init"
 )
 
 const (

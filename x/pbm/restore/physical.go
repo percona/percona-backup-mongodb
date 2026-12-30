@@ -1,0 +1,2001 @@
+package restore
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	slog "log"
+	"math/rand"
+	"net"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
+	"go.uber.org/zap"
+	"golang.org/x/mod/semver"
+	"golang.org/x/sync/errgroup"
+	"gopkg.in/yaml.v2"
+
+	"github.com/percona/percona-backup-mongodb/x/pbm/backup"
+	"github.com/percona/percona-backup-mongodb/x/pbm/compress"
+	"github.com/percona/percona-backup-mongodb/x/pbm/config"
+	"github.com/percona/percona-backup-mongodb/x/pbm/connect"
+	"github.com/percona/percona-backup-mongodb/x/pbm/defs"
+	"github.com/percona/percona-backup-mongodb/x/pbm/errors"
+	"github.com/percona/percona-backup-mongodb/x/pbm/phasesync"
+	"github.com/percona/percona-backup-mongodb/x/pbm/restore/phys"
+	"github.com/percona/percona-backup-mongodb/x/pbm/status"
+	"github.com/percona/percona-backup-mongodb/x/pbm/storage"
+	"github.com/percona/percona-backup-mongodb/x/pbm/storage/factory"
+	"github.com/percona/percona-backup-mongodb/x/pbm/task"
+	"github.com/percona/percona-backup-mongodb/x/pbm/topo"
+	"github.com/percona/percona-backup-mongodb/x/pbm/version"
+)
+
+var ErrInvalidOptions = errors.New("invalid restore options")
+
+const (
+	// todo: expose this as config param
+	// barrierTTL is how long after an agent stops renewing its lease the rest
+	// of the group declares it lost.
+	barrierTTL = 10 * time.Second
+
+	defaultRSdbpath   = "/data/db"
+	defaultCSRSdbpath = "/data/configdb"
+	bcpDir            = "__dir__"
+
+	physRestoresDir = ".pbm.restore"
+
+	mongofslock = "mongod.lock"
+
+	defaultPort = 27017
+
+	tryConnCount      = 5
+	tryConnTimeout    = 5 * time.Minute
+	mongodPortTimeout = 5 * time.Minute
+
+	// setErrTimeout is for saving the error status, which is done even if
+	// the restore is canceled.
+	setErrTimeout = 10 * time.Second
+
+	internalMongodLog = "pbm.restore.log"
+)
+
+const (
+	PhaseStarting      phasesync.Phase = "starting"
+	PhaseMetaCreated   phasesync.Phase = "metaCreated"
+	PhaseMetaRSCreated phasesync.Phase = "metaCreatedRS"
+	PhaseRunning       phasesync.Phase = "running"
+	PhaseDone          phasesync.Phase = "done"
+)
+
+var phases = []phasesync.Phase{
+	PhaseStarting,
+	PhaseMetaCreated,
+	PhaseMetaRSCreated,
+	PhaseRunning,
+	PhaseDone,
+}
+
+type Options struct {
+	BackupName       string            `bson:"backupName" json:"backup_name"`
+	RSMap            map[string]string `bson:"rsMap,omitempty" json:"rs_map,omitempty"`
+	NumParallelFiles int               `bson:"numParallelFiles,omitempty" json:"num_parallel_files,omitempty"`
+}
+
+func (o *Options) validate() error {
+	o.BackupName = strings.TrimSpace(o.BackupName)
+	if len(o.BackupName) == 0 {
+		return errors.Wrap(ErrInvalidOptions, "backup name should be specified")
+	}
+
+	if o.NumParallelFiles < 0 {
+		return errors.Wrapf(ErrInvalidOptions,
+			"number of parallel files %d: must be positive", o.NumParallelFiles)
+	}
+
+	return nil
+}
+
+type PhysSvc struct {
+	lg        *zap.Logger
+	ccDB      *clientv3.Client
+	repo      *Repo
+	bcpRepo   *backup.Repo
+	configSvc *config.Svc
+	statusSvc *status.Svc
+	composer  *task.Composer
+
+	leadConn connect.Client
+	nodeConn *mongo.Client
+
+	agentID string
+}
+
+func NewPhysSvc(
+	lg *zap.Logger,
+	ccDB *clientv3.Client,
+	restoreRepo *Repo,
+	backupRepo *backup.Repo,
+	statusSvc *status.Svc,
+	configSvc *config.Svc,
+	composer *task.Composer,
+	nodeConn *mongo.Client,
+	leadConn connect.Client,
+	agentID string,
+) *PhysSvc {
+	return &PhysSvc{
+		lg:        lg.Named("restore"),
+		ccDB:      ccDB,
+		repo:      restoreRepo,
+		bcpRepo:   backupRepo,
+		statusSvc: statusSvc,
+		configSvc: configSvc,
+		composer:  composer,
+		leadConn:  leadConn,
+		nodeConn:  nodeConn,
+		agentID:   agentID,
+	}
+}
+
+// mongoCfg contains tmp state for mongod and cluster config during the restore.
+type mongoCfg struct {
+	setName   string
+	nodeName  string // host:port of the node within the replset config
+	configSvr bool   // node belongs to the config server replset
+
+	dbpath  string
+	rsConf  *topo.RSConfig // original replset config
+	secOpts *topo.MongodOptsSec
+	shards  map[string]string // original shards list on config server
+	cfgConn string            // shardIdentity configsvrConnectionString
+
+	tmpPort       int // an ephemeral port to restart mongod on during the restore
+	tmpConf       *os.File
+	tmpMongod     *os.Process   // the last mongod started on tmpPort
+	tmpMongodDone chan struct{} // closed when tmpMongod exits
+}
+
+// bcpData tmp state for backup being restored.
+type bcpData struct {
+	bcp       *backup.BackupMeta
+	files     []files
+	bcpSizeRS int64 // total uncompressed size of the backup for RS (including all increments)
+	restoreTS bson.Timestamp
+}
+
+type files struct {
+	BcpName string
+	Cmpr    compress.CompressionType
+	Data    []backup.File
+
+	// dbpath to cut from destination if there is any (see PBM-1058)
+	dbpath string
+}
+
+// restoreCfg is the settings of a single restore, resolved from the PBM config
+// and the restore options.
+type restoreCfg struct {
+	mongod                string        // location of mongod used for internal restarts
+	mongodShutdownTimeout time.Duration // how long to wait for mongod to shut down
+
+	rsMap            map[string]string
+	bufSize          int // copy buffer size, 0 means the default one
+	numParallelFiles int
+}
+
+func (r *PhysSvc) Start(ctx context.Context, opts Options) (*task.Task, error) {
+	if err := opts.validate(); err != nil {
+		return nil, err
+	}
+
+	// do backup validation
+	bcp, err := r.bcpRepo.Get(ctx, opts.BackupName)
+	if err != nil {
+		if errors.Is(err, backup.ErrNotFound) {
+			return nil, errors.Wrapf(ErrInvalidOptions, "backup %q not found", opts.BackupName)
+		}
+		return nil, errors.Wrap(err, "get backup metadata")
+	}
+	if err := checkBackup(bcp); err != nil {
+		return nil, errors.Wrap(ErrInvalidOptions, err.Error())
+	}
+	if err := checkReplsets(bcp, r.statusSvc.GetAllMembers(), opts.RSMap); err != nil {
+		return nil, errors.Wrap(ErrInvalidOptions, err.Error())
+	}
+
+	return r.composer.Restore(ctx, newRestoreName(), opts)
+}
+
+// checkBackup verifies, by its metadata only, that the backup can be restored.
+func checkBackup(bcp *backup.BackupMeta) error {
+	if bcp.Type != defs.PhysicalBackup && bcp.Type != defs.IncrementalBackup {
+		return errors.Errorf("backup type %s is not supported by physical restore", bcp.Type)
+	}
+
+	if bcp.Status != backup.StatusDone {
+		return errors.Errorf("backup wasn't successful: status: %s, error: %s", bcp.Status, bcp.Error)
+	}
+
+	if !version.CompatibleWith(bcp.PBMVersion, version.BreakingChangesMap[bcp.Type]) {
+		return errors.Errorf("backup version (v%s) is not compatible with PBM v%s",
+			bcp.PBMVersion, version.Current().Version)
+	}
+
+	return nil
+}
+
+// checkReplsets verifies that the backup and the cluster have the same replica sets.
+func checkReplsets(bcp *backup.BackupMeta, members []status.AgentInfo, rsMap map[string]string) error {
+	mongoRSNames := make(map[string]bool)
+	for _, m := range members {
+		if m.MongoInfo.SetName != "" {
+			mongoRSNames[m.MongoInfo.SetName] = true
+		}
+	}
+
+	mapRevRS := MakeReverseRSMapFunc(rsMap)
+	mappedRSNames := make(map[string]bool)
+	var notInBackup []string
+	for name := range mongoRSNames {
+		mappedRSNames[mapRevRS(name)] = true
+		if getRS(bcp, mapRevRS(name)) == nil {
+			notInBackup = append(notInBackup, name)
+		}
+	}
+	if len(notInBackup) > 0 {
+		slices.Sort(notInBackup)
+		return errors.Errorf("no data in the backup for the replica sets: %s", strings.Join(notInBackup, ", "))
+	}
+
+	var notInCluster []string
+	for _, rs := range bcp.Replsets {
+		if !mappedRSNames[rs.Name] {
+			notInCluster = append(notInCluster, rs.Name)
+		}
+	}
+	if len(notInCluster) > 0 {
+		slices.Sort(notInCluster)
+		return errors.Errorf("replica sets from the backup are not in the cluster: %s", strings.Join(notInCluster, ", "))
+	}
+
+	// rsMap can map two replica sets from the cluster to the same one in the backup
+	if len(mongoRSNames) != len(bcp.Replsets) {
+		return errors.Errorf("the cluster has %d replica sets, but the backup has %d",
+			len(mongoRSNames), len(bcp.Replsets))
+	}
+
+	return nil
+}
+
+func newRestoreName() string {
+	return time.Now().UTC().Format(time.RFC3339Nano)
+}
+
+// Run performs this agent's part (core restore job) of the physical restore: it restores data from
+// the physical backup stored on the backup storage.
+//
+// Coordination between nodes happens via etcd's (/pbm/restores prefix, see restore.Repo type).
+//
+// Every node of the replicaset is taking part in a physical restore.
+// In that way, we avoid resync between nodes after the restore.
+// Each node in the cluster does:
+//   - Stores current replicset config and mongod port.
+//   - Stops mongod and wipes out datadir.
+//   - Copies backup data to the datadir.
+//   - Starts standalone mongod on ephemeral (tmp) port and reset some internal
+//     data also setting one-node replicaset and sets oplogTruncateAfterPoint
+//     to the backup's `last write`. `oplogTruncateAfterPoint` set the time up
+//     to which journals would be replayed.
+//   - Starts standalone mongod to recover oplog from journals.
+//   - Shuts down mongod and agent.
+//   - The leader stores metadata in etcd.
+//
+//nolint:nonamedreturns
+func (r *PhysSvc) Run(
+	ctx context.Context,
+	name string,
+	groupSize int,
+	isLeader bool,
+	rawOpts json.RawMessage,
+) (err error) {
+	lg := r.lg.With(zap.String("restore", name), zap.Bool("leader", isLeader))
+	lg.Info("running restore")
+	startTime := time.Now().UTC()
+
+	if r.nodeConn == nil || r.leadConn == nil {
+		return backup.ErrNotAttached
+	}
+
+	agent, err := r.statusSvc.GetMember(r.agentID)
+	if err != nil {
+		return errors.Wrap(err, "get agent")
+	}
+	isSharded := agent.MongoInfo.Sharded
+
+	opts := Options{}
+	if err := json.Unmarshal(rawOpts, &opts); err != nil {
+		return errors.Wrap(err, "unmarshal backup options")
+	}
+
+	b, err := phasesync.New(ctx, r.ccDB, phasesync.Options{
+		Prefix: phasesync.TaskPrefix(name),
+		ID:     r.agentID,
+		Size:   groupSize,
+		Phases: phases,
+		TTL:    barrierTTL,
+	})
+	if err != nil {
+		return errors.Wrap(err, "join phase barrier")
+	}
+	defer func() {
+		if err := b.Close(); err != nil {
+			lg.Warn("leave phase barrier", zap.Error(err))
+		}
+	}()
+
+	pTS, err := b.AdvanceWithLog(ctx, lg, PhaseStarting, isSharded, startTime)
+	if err != nil {
+		return err
+	}
+
+	if isLeader {
+		err = r.initMeta(
+			ctx,
+			name,
+			opts.BackupName,
+			startTime.Unix(),
+			agent.MongoInfo.MongoVersion,
+			agent.MongoInfo.FCV,
+		)
+		if err != nil {
+			return errors.Wrap(err, "init meta")
+		}
+		lg.Info("init restore meta")
+	}
+
+	defer func() {
+		if err != nil && isLeader {
+			r.saveClusterError(lg, name, err)
+		}
+	}()
+
+	pTS, err = b.AdvanceWithLog(ctx, lg, PhaseMetaCreated, isSharded, pTS)
+	if err != nil {
+		return err
+	}
+
+	if agent.MongoInfo.IsPrimary {
+		rsMeta := &RestoreReplset{
+			Name:         agent.MongoInfo.SetName,
+			PBMVersion:   agent.Version,
+			MongoVersion: agent.MongoInfo.MongoVersion,
+			FCV:          agent.MongoInfo.FCV,
+			Status:       StatusInProgress,
+			Nodes:        []RestoreNode{},
+		}
+		err = r.repo.UpdateRSMeta(ctx, name, rsMeta)
+		if err != nil {
+			return errors.Wrap(err, "add rs meta")
+		}
+	}
+	nodeDone := false // once set, the defers (x2) below don't save the error status in meta
+	defer func() {
+		if err != nil && !nodeDone {
+			r.saveRSError(lg, name, agent.MongoInfo.SetName, err)
+		}
+	}()
+
+	pTS, err = b.AdvanceWithLog(ctx, lg, PhaseMetaRSCreated, isSharded, pTS)
+	if err != nil {
+		return err
+	}
+
+	nodeMeta := &RestoreNode{
+		Name:         agent.MongoInfo.Me,
+		Status:       StatusInProgress,
+		PBMVersion:   agent.Version,
+		MongoVersion: agent.MongoInfo.MongoVersion,
+		FCV:          agent.MongoInfo.FCV,
+	}
+	err = r.repo.UpdateNodeMeta(ctx, name, agent.MongoInfo.SetName, nodeMeta)
+	if err != nil {
+		return errors.Wrap(err, "add node meta")
+	}
+	defer func() {
+		if err != nil && !nodeDone {
+			r.saveNodeError(lg, name, agent.MongoInfo.SetName, agent.MongoInfo.Me, err)
+		}
+	}()
+
+	// todo: add support for the profiles
+	cfg, err := r.configSvc.Get(ctx, "")
+	if err != nil {
+		return errors.Wrap(err, "get pbm config")
+	}
+
+	stg, err := factory.Create(&cfg.Storage)
+	if err != nil {
+		return errors.Wrap(err, "get storage")
+	}
+	lg.Info(
+		"backup storage created",
+		zap.String("type", cfg.Storage.Typ()),
+		zap.String("path", cfg.Storage.Path()),
+	)
+
+	mCfg, err := r.initMongodOpts(ctx, &agent.MongoInfo)
+	if err != nil {
+		return err
+	}
+	rCfg := r.resolveCfgParams(mCfg, cfg, &opts)
+
+	bData, err := r.prepareBackup(ctx, lg, stg, mCfg, rCfg, opts.BackupName, agent.MongoInfo.MongoVersion)
+	if err != nil {
+		return err
+	}
+
+	// todo: turn off pitr, slicer shold be stop during restore
+
+	// Detect configurations where mongod shutdown is impossible.
+	if err = r.checkShutdownFails(ctx); err != nil {
+		return err
+	}
+
+	if err = r.setTmpConf(mCfg, rCfg, bData); err != nil {
+		return errors.Wrap(err, "set tmp config")
+	}
+	defer r.rmTmpConf(lg, mCfg)
+
+	pTS, err = b.AdvanceWithLog(ctx, lg, PhaseRunning, isSharded, pTS)
+	if err != nil {
+		return err
+	}
+
+	lg.Debug("running physical restore", zap.Int("tmp-port", mCfg.tmpPort))
+
+	r.statusSvc.SetRstMode()
+	defer r.statusSvc.UnsetRstMode()
+
+	// On this stage, mongod is gonna be turned off.
+	lg.Info("stopping mongod and flushing old data")
+	err = r.flush(ctx, lg, mCfg, rCfg)
+	if err != nil {
+		return err
+	}
+
+	// A point of no return. From now on, we should clean the dbPath if an
+	// error happens before the node is restored successfully.
+	// The mongod most probably won't start anyway (or will start in an
+	// inconsistent state). But the clean path will allow starting the cluster
+	// and doing InitialSync on this node should the restore succeed on other
+	// nodes.
+	//
+	// Should not be set before `r.flush()` as `flush` cleans the dbPath on its
+	// own (which sets the no-return point).
+	if err = r.restoreData(ctx, lg, stg, mCfg, rCfg, bData); err != nil {
+		return err
+	}
+	nodeDone = true
+	lg.Info("restore on node succeed")
+	// The node at this stage was restored successfully, so we shouldn't
+	// clean up dbPath nor write error status for the node whatever happens
+	// next.
+
+	err = r.repo.SetNodeDone(ctx, name, agent.MongoInfo.SetName, agent.MongoInfo.Me)
+	if err != nil {
+		return errors.Wrap(err, "set node done status")
+	}
+	if agent.MongoInfo.IsPrimary {
+		if err = r.repo.SetRSDone(ctx, name, agent.MongoInfo.SetName); err != nil {
+			return errors.Wrap(err, "set rs done status")
+		}
+	}
+
+	lost, err := b.AdvanceUntilEndWithLog(ctx, lg, PhaseDone, isSharded, pTS)
+	if err != nil {
+		return errors.Wrap(err, "wait for all agents to finish")
+	}
+
+	finishTime := time.Now().UTC()
+	if isLeader {
+		var cause error
+		if lost > 0 {
+			cause = errors.Errorf("%d of %d agents failed", lost, groupSize)
+		}
+		if err = r.repo.SetFinishedStatus(ctx, name, finishTime.Unix(), cause); err != nil {
+			return errors.Wrap(err, "set restore finished status")
+		}
+		if err = r.writeMeta(ctx, lg, name, stg); err != nil {
+			return errors.Wrap(err, "write restore meta")
+		}
+	}
+
+	if lost > 0 {
+		lg.Warn("lost members during restore", zap.Int("lostMembers", lost))
+	}
+	lg.Info("restore finished",
+		zap.Time("start", startTime),
+		zap.Time("finish", finishTime),
+		zap.Duration("duration", finishTime.Sub(startTime)))
+
+	return nil
+}
+
+// saveClusterError saves the error status of the whole restore.
+func (r *PhysSvc) saveClusterError(lg *zap.Logger, name string, cause error) {
+	ctx, cancel := context.WithTimeout(context.Background(), setErrTimeout)
+	defer cancel()
+
+	if err := r.repo.SetError(ctx, name, cause); err != nil {
+		lg.Error("set cluster error status", zap.Error(err))
+	}
+}
+
+// saveRSError saves the error status of the replica set.
+func (r *PhysSvc) saveRSError(lg *zap.Logger, name, rsName string, cause error) {
+	ctx, cancel := context.WithTimeout(context.Background(), setErrTimeout)
+	defer cancel()
+
+	if err := r.repo.SetRSError(ctx, name, rsName, cause); err != nil {
+		lg.Error("set RS error status", zap.Error(err))
+	}
+}
+
+// saveNodeError saves the error status of the node.
+func (r *PhysSvc) saveNodeError(lg *zap.Logger, name, rsName, nodeName string, cause error) {
+	ctx, cancel := context.WithTimeout(context.Background(), setErrTimeout)
+	defer cancel()
+
+	if err := r.repo.SetNodeError(ctx, name, rsName, nodeName, cause); err != nil {
+		lg.Error("set node error status", zap.Error(err))
+	}
+}
+
+func (s *PhysSvc) initMeta(
+	ctx context.Context,
+	name, backupName string,
+	startTime int64,
+	mongoVer string,
+	fcv string,
+) error {
+	meta := &RestoreMeta{
+		Type:         defs.PhysicalBackup,
+		Name:         name,
+		Backup:       backupName,
+		Status:       StatusInProgress,
+		Replsets:     []RestoreReplset{},
+		PBMVersion:   version.Current().Version,
+		MongoVersion: mongoVer,
+		FCV:          fcv,
+		StartTime:    startTime,
+	}
+
+	return s.repo.Insert(ctx, meta)
+}
+
+// writeMeta dumps the restore metadata on the storage.
+func (r *PhysSvc) writeMeta(
+	ctx context.Context,
+	lg *zap.Logger,
+	name string,
+	stg storage.Storage,
+) error {
+	meta, err := r.repo.Get(ctx, name)
+	if err != nil {
+		return errors.Wrap(err, "get restore meta")
+	}
+
+	data, err := json.MarshalIndent(meta, "", "\t")
+	if err != nil {
+		return errors.Wrap(err, "marshal meta")
+	}
+
+	fname := fmt.Sprintf("%s/%s.json", physRestoresDir, meta.Name)
+	err = stg.Save(fname, bytes.NewReader(data), storage.Size(int64(len(data))))
+	if err != nil {
+		return errors.Wrapf(err, "save %q", fname)
+	}
+	lg.Info("metadata for the restore operation is written to storage", zap.String("file", fname))
+
+	return nil
+}
+
+func (r *PhysSvc) initMongodOpts(ctx context.Context, mongoInfo *status.MongoInfo) (*mongoCfg, error) {
+	if mongoInfo.SetName == "" {
+		return nil, errors.New("undefined replica set")
+	}
+
+	opts, err := topo.GetMongodOpts(ctx, r.nodeConn, nil)
+	if err != nil {
+		return nil, errors.Wrap(err, "get mongo options")
+	}
+	dbpath := opts.Storage.DBpath
+	if dbpath == "" {
+		dbpath = defaultRSdbpath
+		if mongoInfo.ConfigSvr {
+			dbpath = defaultCSRSdbpath
+		}
+	}
+
+	if opts.Net.Port == 0 {
+		opts.Net.Port = defaultPort
+	}
+
+	rsConf, err := topo.GetReplSetConfig(ctx, r.nodeConn)
+	if err != nil {
+		return nil, errors.Wrap(err, "get replset config")
+	}
+
+	var shards map[string]string
+	var cfgConn string
+	if mongoInfo.Sharded {
+		ss, err := topo.ClusterMembers(ctx, r.leadConn.MongoClient())
+		if err != nil {
+			return nil, errors.Wrap(err, "get shards")
+		}
+
+		shards = make(map[string]string)
+		for _, s := range ss {
+			shards[s.ID] = s.Host
+		}
+
+		if !mongoInfo.ConfigSvr {
+			cfgConn, err = topo.ConfSvrConn(ctx, r.nodeConn)
+			if err != nil {
+				return nil, errors.Wrap(err, "get configsvrConnectionString")
+			}
+		}
+	}
+
+	tmpPort, err := peekTmpPort(opts.Net.Port)
+	if err != nil {
+		return nil, errors.Wrap(err, "peek tmp port")
+	}
+
+	return &mongoCfg{
+		setName:   mongoInfo.SetName,
+		nodeName:  mongoInfo.Me,
+		configSvr: mongoInfo.ConfigSvr,
+		dbpath:    dbpath,
+		tmpPort:   tmpPort,
+		rsConf:    rsConf,
+		shards:    shards,
+		cfgConn:   cfgConn,
+		secOpts:   opts.Security,
+	}, nil
+}
+
+// resolveCfgParams resolves settings of a single restore: the restore option
+// overrides the config, and the config overrides the default value.
+func (r *PhysSvc) resolveCfgParams(mCfg *mongoCfg, cfg *config.Config, opts *Options) *restoreCfg {
+	mongod := "mongod" // run from $PATH by default
+	numParallelFiles := 1
+	if cfg.Restore != nil {
+		if cfg.Restore.MongodLocation != "" {
+			mongod = cfg.Restore.MongodLocation
+		}
+		if m, ok := cfg.Restore.MongodLocationMap[mCfg.nodeName]; ok {
+			mongod = m
+		}
+		if cfg.Restore.NumParallelFiles > 0 {
+			numParallelFiles = cfg.Restore.NumParallelFiles
+		}
+	}
+	if opts.NumParallelFiles > 0 {
+		numParallelFiles = opts.NumParallelFiles
+	}
+
+	var bufSize int
+	if cfg.Storage.Filesystem != nil {
+		bufSize = cfg.Storage.Filesystem.GetRestoreBuffSize()
+	}
+
+	return &restoreCfg{
+		mongod:                mongod,
+		mongodShutdownTimeout: cfg.Restore.MongodShutdown(),
+		rsMap:                 opts.RSMap,
+		bufSize:               bufSize,
+		numParallelFiles:      numParallelFiles,
+	}
+}
+
+// peeks a random free port in a range [minPort, maxPort]
+func peekTmpPort(current int) (int, error) {
+	const (
+		rng = 1111
+		try = 150
+	)
+
+	for range try {
+		p := current + rand.Intn(rng) + 1
+		ln, err := net.Listen("tcp", ":"+strconv.Itoa(p))
+		if err == nil {
+			ln.Close()
+			return p, nil
+		}
+	}
+
+	return -1, errors.Errorf("can't find unused port in range [%d, %d]", current, current+rng)
+}
+
+func (r *PhysSvc) prepareBackup(
+	ctx context.Context,
+	lg *zap.Logger,
+	stg storage.Storage,
+	mCfg *mongoCfg,
+	rCfg *restoreCfg,
+	backupName, mongoVer string,
+) (*bcpData, error) {
+	bcp, err := r.bcpRepo.Get(ctx, backupName)
+	if err != nil {
+		return nil, errors.Wrap(err, "get backup metadata")
+	}
+
+	if err := checkBackup(bcp); err != nil {
+		return nil, err
+	}
+
+	// the status service has no version if the last read of the local mongod failed
+	if mongoVer == "" {
+		return nil, errors.New("unknown mongodb version")
+	}
+
+	if semver.Compare(majmin(bcp.MongoVersion), majmin(mongoVer)) != 0 {
+		return nil, errors.Errorf("backup's Mongo version (%s) is not compatible with Mongo %s",
+			bcp.MongoVersion, mongoVer)
+	}
+
+	mv, err := r.checkMongod(rCfg, bcp.MongoVersion)
+	if err != nil {
+		return nil, errors.Wrap(err, "check mongod binary")
+	}
+	lg.Debug("mongod binary info and backup version",
+		zap.String("mongodBin", rCfg.mongod),
+		zap.String("mongodBinVer", mv),
+		zap.String("mongodBackupVer", bcp.MongoVersion),
+		zap.String("mongodNodeVer", mongoVer),
+	)
+
+	bcpFiles, bcpSizeRS, err := r.resolveBcpFiles(ctx, lg, stg, mCfg, rCfg, bcp)
+	if err != nil {
+		return nil, errors.Wrap(err, "get data for restore")
+	}
+
+	return &bcpData{
+		bcp:       bcp,
+		files:     bcpFiles,
+		bcpSizeRS: bcpSizeRS,
+		restoreTS: bcp.LastWriteTS,
+	}, nil
+}
+
+// ensure mongod for internal restarts is available and matches
+// the backup's version
+//
+//nolint:nonamedreturns
+func (r *PhysSvc) checkMongod(rCfg *restoreCfg, needVersion string) (version string, err error) {
+	cmd := exec.Command(rCfg.mongod, "--version")
+
+	stderr := &bytes.Buffer{}
+	stdout := &bytes.Buffer{}
+
+	cmd.Stderr = stderr
+	cmd.Stdout = stdout
+
+	err = cmd.Run()
+	if err != nil {
+		return "", errors.Errorf("run: %v. stderr: %s", err, stderr)
+	}
+
+	_, v, ok := strings.Cut(strings.Split(stdout.String(), "\n")[0], "db version ")
+	if !ok {
+		return "", errors.Errorf("parse version from output %s", stdout.String())
+	}
+
+	if semver.Compare(majmin(needVersion), majmin(v)) != 0 {
+		return "", errors.Errorf("backup's Mongo version (%s) is not compatible with mongod %s", needVersion, v)
+	}
+
+	return v, nil
+}
+
+func majmin(v string) string {
+	if len(v) == 0 {
+		return v
+	}
+
+	if v[0] != 'v' {
+		v = "v" + v
+	}
+
+	return semver.MajorMinor(v)
+}
+
+// resolveBcpFiles returns the replset files that have to be copied to the target
+// during the restore.
+// For non-incremental backups it's just the content of backups files (data) and
+// journals. For the incrementals, it will gather files from preceding backups
+// traveling back in time from the target backup up to the closest base.
+// `Off == -1 && Len == -1` means the file remains unchanged since the last
+// backup and there is no data in this backup. We need such info in
+// the target backup to know which files from preceding backups should be
+// restored. Only files listed in the target backup will be restored.
+//
+// The restore should be done in reverse order. Applying files (diffs)
+// starting from the base and moving forward in time up to the target backup.
+//
+// Additionally total uncompressed backup size for RS is callculated
+// in this method.
+func (r *PhysSvc) resolveBcpFiles(
+	ctx context.Context,
+	lg *zap.Logger,
+	stg storage.Storage,
+	mCfg *mongoCfg,
+	rCfg *restoreCfg,
+	bcp *backup.BackupMeta,
+) ([]files, int64, error) {
+	setName := MakeReverseRSMapFunc(rCfg.rsMap)(mCfg.setName)
+	rs := getRS(bcp, setName)
+	if rs == nil {
+		return nil, 0, errors.Errorf("no data in the backup for the replica set %s", setName)
+	}
+
+	if version.HasFilelistFile(bcp.PBMVersion) {
+		filelistPath := path.Join(bcp.Name, setName, backup.FilelistName)
+		rdr, err := stg.SourceReader(filelistPath)
+		if err != nil {
+			return nil, 0, errors.Wrapf(err, "open filelist %q", filelistPath)
+		}
+		defer rdr.Close()
+
+		filelist, err := backup.ReadFilelist(rdr)
+		rdr.Close()
+		if err != nil {
+			return nil, 0, errors.Wrap(err, "parse filelist")
+		}
+
+		rs.Files = filelist
+	}
+
+	targetFiles := make(map[string]bool)
+	for _, f := range append(rs.Files, rs.Journal...) {
+		targetFiles[f.Name] = false
+	}
+
+	var bcpFiles []files
+	bcpSizeRS := rs.SizeUncompressed
+
+	for {
+		data := files{
+			BcpName: bcp.Name,
+			Cmpr:    bcp.Compression,
+			Data:    []backup.File{},
+		}
+		// todo: can be removed or at least refactored
+		// PBM-1058
+		var is1058 bool
+		for _, f := range append(rs.Files, rs.Journal...) {
+			if _, ok := targetFiles[f.Name]; ok && f.Off >= 0 && f.Len >= 0 {
+				data.Data = append(data.Data, f)
+				targetFiles[f.Name] = true
+
+				if data.dbpath == "" {
+					is1058, data.dbpath = findDBpath(f.Name)
+				}
+			}
+		}
+		if is1058 {
+			lg.Debug(
+				"issue PBM-1058 detected in backup",
+				zap.String("backupName", bcp.Name),
+				zap.String("dbpath", data.dbpath),
+			)
+		}
+
+		bcpFiles = append(bcpFiles, data)
+
+		if bcp.SrcBackup == "" {
+			// if base backup doesn't have size, we cannot calculate total size
+			if rs.SizeUncompressed == 0 {
+				bcpSizeRS = 0 // zero is used as the flag
+			}
+			break
+		}
+
+		lg.Debug(
+			"get source backup",
+			zap.String("sourceBackup", bcp.SrcBackup),
+		)
+		var err error
+		bcp, err = r.bcpRepo.Get(ctx, bcp.SrcBackup)
+		if err != nil {
+			return nil, 0, errors.Wrapf(err, "get source backup")
+		}
+		rs = getRS(bcp, setName)
+		if rs == nil {
+			return nil, 0, errors.Errorf("no data in the source backup %s for the replica set %s", bcp.Name, setName)
+		}
+		bcpSizeRS += rs.SizeUncompressed
+
+		// todo: remove file list check
+		if version.HasFilelistFile(bcp.PBMVersion) {
+			filelistPath := path.Join(bcp.Name, setName, backup.FilelistName)
+			rdr, err := stg.SourceReader(filelistPath)
+			if err != nil {
+				return nil, 0, errors.Wrapf(err, "open filelist %q", filelistPath)
+			}
+			defer rdr.Close()
+
+			filelist, err := backup.ReadFilelist(rdr)
+			rdr.Close()
+			if err != nil {
+				return nil, 0, errors.Wrap(err, "parse filelist")
+			}
+
+			rs.Files = filelist
+		}
+	}
+
+	// Directories only. Incremental $backupCusor returns collections that
+	// were created but haven't ended up in the checkpoint yet in the format
+	// if they don't belong to this backup (see PBM-1063). PBM doesn't copy
+	// such files. But they are already in WT metadata. PSMDB (WT) handles
+	// this by creating such files during the start. But fails to do so if
+	// it runs with `directoryPerDB` option. Namely fails to create a directory
+	// for the collections. So we have to detect and create these directories
+	// during the restore.
+	var dirs []backup.File
+	dirsm := make(map[string]struct{})
+	for f, was := range targetFiles {
+		if !was {
+			dir := path.Dir(f)
+			if _, ok := dirsm[dir]; dir != "." && !ok {
+				dirs = append(dirs, backup.File{
+					Name: f,
+					Off:  -1,
+					Len:  -1,
+					Size: -1,
+				})
+				dirsm[dir] = struct{}{}
+			}
+		}
+	}
+
+	if len(dirs) > 0 {
+		bcpFiles = append(bcpFiles, files{
+			BcpName: bcpDir,
+			Data:    dirs,
+		})
+	}
+
+	return bcpFiles, bcpSizeRS, nil
+}
+
+// dstName returns the backup file name relative to the target dbpath.
+// Names that point to dbpath itself or outside of it are rejected.
+func dstName(name, srcDBpath string) (string, error) {
+	// srcDBpath is cut from the name if there is any (see PBM-1058).
+	// a leading slash without a known prefix is still relative to dbpath
+	rel := strings.TrimLeft(strings.TrimPrefix(name, srcDBpath), "/")
+	if !filepath.IsLocal(rel) || filepath.Clean(rel) == "." {
+		return "", errors.Errorf("file name %q is not inside dbpath", name)
+	}
+	return rel, nil
+}
+
+// Checks if dbpath exists in the file name (affected by PBM-1058) and
+// returns it.
+// We suppose that "journal" will always be present in the backup and it is
+// always in the dbpath root and doesn't contain subdirs, only files. Having
+// a leading `/` indicates that restore was affected by PBM-1058 but only
+// with journal files we may detect the exact prefix.
+func findDBpath(fname string) (bool, string) {
+	if !strings.HasPrefix(fname, "/") {
+		return false, ""
+	}
+
+	is := true
+	d, _ := path.Split(fname)
+	prefix := ""
+	if strings.HasSuffix(d, "/journal/") {
+		prefix = path.Dir(d[0 : len(d)-1])
+	}
+	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+
+	return is, prefix
+}
+
+func getRS(bcp *backup.BackupMeta, rs string) *backup.BackupReplset {
+	for _, r := range bcp.Replsets {
+		if r.Name == rs {
+			return &r
+		}
+	}
+	return nil
+}
+
+// checkShutdownFails returns an error if mongod rejects {shutdown: 1}.
+// Without auth, MongoDB only accepts shutdown from localhost connections.
+func (r *PhysSvc) checkShutdownFails(ctx context.Context) error {
+	authOn, err := r.authEnabled(ctx)
+	if err != nil {
+		return err
+	}
+	if authOn {
+		return nil
+	}
+
+	// Auth is not enforced — check if the connection is from localhost
+	res := r.nodeConn.Database("admin").RunCommand(ctx, bson.D{{"whatsmyuri", 1}})
+	var uri struct {
+		You string `bson:"you"`
+	}
+	if err := res.Decode(&uri); err != nil {
+		return errors.Wrap(err, "check connection source address")
+	}
+
+	host, _, err := net.SplitHostPort(uri.You)
+	if err != nil {
+		return errors.Wrapf(err, "parse connection address %q", uri.You)
+	}
+
+	ip := net.ParseIP(host)
+	if ip != nil && ip.IsLoopback() {
+		return nil
+	}
+
+	return errors.New("shutdown not possible: non-localhost connection with auth disabled")
+}
+
+func (r *PhysSvc) authEnabled(ctx context.Context) (bool, error) {
+	var result struct {
+		Parsed struct {
+			Security struct {
+				Authorization   string `bson:"authorization"`
+				KeyFile         string `bson:"keyFile"`
+				ClusterAuthMode string `bson:"clusterAuthMode"`
+			} `bson:"security"`
+		} `bson:"parsed"`
+	}
+	err := r.nodeConn.Database("admin").RunCommand(ctx, bson.D{{"getCmdLineOpts", 1}}).Decode(&result)
+	if err != nil {
+		return false, errors.Wrap(err, "get mongod auth config")
+	}
+
+	sec := result.Parsed.Security
+	return sec.KeyFile != "" || sec.Authorization == "enabled" || sec.ClusterAuthMode != "", nil
+}
+
+// setTmpConf creates mongod tmp config file for patching data files.
+func (r *PhysSvc) setTmpConf(mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData) error {
+	opts := &topo.MongodOpts{}
+	opts.Storage = *topo.NewMongodOptsStorage()
+	setName := MakeReverseRSMapFunc(rCfg.rsMap)(mCfg.setName)
+	if rs := getRS(bData.bcp, setName); rs != nil && rs.MongodOpts != nil {
+		opts.Storage = rs.MongodOpts.Storage
+	}
+
+	opts.Net.BindIP = "localhost"
+	opts.Net.Port = mCfg.tmpPort
+	opts.Storage.DBpath = mCfg.dbpath
+	opts.Security = mCfg.secOpts
+
+	f, err := os.CreateTemp("", "pbmMongdTmpConf")
+	if err != nil {
+		return errors.Wrap(err, "create tmp config")
+	}
+	defer f.Close()
+
+	if err := writeMongodOpts(f, opts); err != nil {
+		_ = os.Remove(f.Name())
+		return err
+	}
+
+	mCfg.tmpConf = f
+	return nil
+}
+
+// writeMongodOpts writes mongod options to the local file in the YAML format.
+func writeMongodOpts(f *os.File, opts *topo.MongodOpts) error {
+	enc := yaml.NewEncoder(f)
+	if err := enc.Encode(opts); err != nil {
+		return errors.Wrap(err, "encode options")
+	}
+	if err := enc.Close(); err != nil {
+		return errors.Wrap(err, "close encoder")
+	}
+	if err := f.Sync(); err != nil {
+		return errors.Wrap(err, "fsync")
+	}
+	return nil
+}
+
+// rmTmpConf removes mongod tmp config file created with setTmpConf.
+func (r *PhysSvc) rmTmpConf(lg *zap.Logger, mCfg *mongoCfg) {
+	if mCfg.tmpConf == nil {
+		return
+	}
+
+	lg.Debug("remove tmp mongod config file")
+	err := os.Remove(mCfg.tmpConf.Name())
+	if err != nil {
+		lg.Error(
+			"remove tmp config",
+			zap.String("tmpConfFileName", mCfg.tmpConf.Name()),
+			zap.Error(err),
+		)
+	}
+}
+
+// flush shuts down mongod and removes all data from dbpath.
+// All nodes in the cluster do it in parallel, without waiting for each other.
+func (r *PhysSvc) flush(ctx context.Context, lg *zap.Logger, mCfg *mongoCfg, rCfg *restoreCfg) error {
+	lg.Debug("shutting down server")
+	err := nodeShutdown(ctx, r.nodeConn)
+	if err != nil && isNonRecoverableShutdownErr(err) {
+		return errors.Wrap(err, "shutdown server")
+	}
+
+	lg.Debug("waiting for the node to shutdown")
+	err = waitMgoShutdown(mCfg.dbpath, rCfg.mongodShutdownTimeout)
+	if err != nil {
+		return errors.Wrap(err, "shutdown")
+	}
+
+	// fallback strategy is disabled, just wipe-up everything in dbpath
+	err = removeAll(lg, mCfg.dbpath)
+	if err != nil {
+		return errors.Wrapf(err, "remove db path")
+	}
+
+	return nil
+}
+
+// nodeShutdown forces mongod to shut down whatever its role is. Zero timeoutSecs
+// means that primary doesn't wait for a secondary to catch up.
+func nodeShutdown(ctx context.Context, m *mongo.Client) error {
+	err := m.Database("admin").RunCommand(ctx, bson.D{
+		{"shutdown", 1},
+		{"force", true},
+		{"timeoutSecs", 0},
+		{"comment", "pbm restore"},
+	}).Err()
+	if err == nil || strings.Contains(err.Error(), "connection closed unexpectedly by the other side") {
+		return nil
+	}
+	return err
+}
+
+// isNonRecoverableShutdownErr returns true if the error from nodeShutdown
+// indicates that mongod will not shut down and waiting would be futile.
+func isNonRecoverableShutdownErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	// Add new non-recoverable error patterns here as needed.
+	nonRecoverablePatterns := []string{
+		"(Unauthorized)",
+		"(ConflictingOperationInProgress) This node is already in the process of stepping down",
+	}
+	for _, p := range nonRecoverablePatterns {
+		if strings.Contains(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// restoreData copies the backup into the flushed dbpath and patches system data.
+// If any of that fails, it wipes dbpath and returns the original error.
+//
+//nolint:nonamedreturns
+func (r *PhysSvc) restoreData(
+	ctx context.Context,
+	lg *zap.Logger,
+	stg storage.Storage,
+	mCfg *mongoCfg,
+	rCfg *restoreCfg,
+	bData *bcpData,
+) (err error) {
+	defer func() {
+		if err != nil {
+			if cerr := r.doFullCleanup(lg, mCfg); cerr != nil {
+				lg.Error("full cleanup", zap.Error(cerr))
+			}
+		}
+	}()
+
+	lg.Info("copying backup data")
+	err = r.copyFiles(ctx, lg, stg, mCfg, rCfg, bData)
+	if err != nil {
+		return errors.Wrap(err, "copy files")
+	}
+
+	pitr := bson.Timestamp{}
+	return r.patchSysData(ctx, lg, mCfg, rCfg, bData, pitr, nil)
+}
+
+// patchSysData performs system files/collections related patching data files.
+// It uses a few mongod restarts during that process.
+func (r *PhysSvc) patchSysData(
+	ctx context.Context,
+	lg *zap.Logger,
+	mCfg *mongoCfg,
+	rCfg *restoreCfg,
+	bData *bcpData,
+	pitr bson.Timestamp,
+	stats *phys.RestoreShardStat,
+) error {
+	lg.Info("preparing data")
+	err := r.prepareData(ctx, lg, mCfg, rCfg, bData)
+	if err != nil {
+		return errors.Wrap(err, "prepare data")
+	}
+
+	lg.Info("recovering oplog as standalone")
+	err = r.recoverStandaloneFromOplog(ctx, lg, mCfg, rCfg)
+	if err != nil {
+		return errors.Wrap(err, "recover oplog as standalone")
+	}
+
+	// apply pitr here
+
+	lg.Info("clean-up and reset replicaset config")
+	err = r.resetRS(ctx, lg, mCfg, rCfg, bData)
+	if err != nil {
+		return errors.Wrap(err, "clean-up, rs_reset")
+	}
+
+	return nil
+}
+
+// copyFileJob is all copy operations targeting one destination file, in the
+// order they must be applied: base backup first and then increments.
+// The main purpose is ability to execute jobs in parallel.
+// ops is empty for a directory-only entry which ensures dst's directory exists.
+type copyFileJob struct {
+	dst string
+	ops []copyOp
+}
+
+// copyOp is a single block/layer to write into a destination file.
+type copyOp struct {
+	src   string
+	fMeta backup.File
+	cmpr  compress.CompressionType
+}
+
+// planCopyFiles walks bData.files in restore order (base -> target) and groups
+// every copy operation by its destination file. The grouping is what makes
+// parallel copying safe, across jobs the destinations differ so they don't race.
+func (r *PhysSvc) planCopyFiles(mCfg *mongoCfg, bData *bcpData, setName string) ([]copyFileJob, error) {
+	var jobs []copyFileJob
+	idxByDst := make(map[string]int)
+
+	add := func(dst string, op *copyOp) {
+		idx, ok := idxByDst[dst]
+		if !ok {
+			idx = len(jobs)
+			idxByDst[dst] = idx
+			jobs = append(jobs, copyFileJob{dst: dst})
+		}
+		if op != nil {
+			jobs[idx].ops = append(jobs[idx].ops, *op)
+		}
+	}
+
+	for i := len(bData.files) - 1; i >= 0; i-- {
+		set := bData.files[i]
+		for _, f := range set.Data {
+			src := filepath.Join(set.BcpName, setName, f.Path(set.Cmpr))
+			// cut dbpath from destination if there is any (see PBM-1058)
+			fname, err := dstName(f.Name, set.dbpath)
+			if err != nil {
+				return nil, err
+			}
+			dst := filepath.Join(mCfg.dbpath, fname)
+
+			// if this is a directory, only ensure it is created.
+			if set.BcpName == bcpDir {
+				add(dst, nil)
+				continue
+			}
+
+			add(dst, &copyOp{src: src, fMeta: f, cmpr: set.Cmpr})
+		}
+	}
+
+	return jobs, nil
+}
+
+func (r *PhysSvc) copyFiles(
+	ctx context.Context,
+	lg *zap.Logger,
+	stg storage.Storage,
+	mCfg *mongoCfg,
+	rCfg *restoreCfg,
+	bData *bcpData,
+) error {
+	setName := MakeReverseRSMapFunc(rCfg.rsMap)(mCfg.setName)
+	jobs, err := r.planCopyFiles(mCfg, bData, setName)
+	if err != nil {
+		return errors.Wrap(err, "plan copy")
+	}
+
+	numWorkers := min(rCfg.numParallelFiles, len(jobs))
+	if numWorkers > 1 {
+		lg.Info(
+			"downloading data",
+			zap.Int("files-in-parallel", numWorkers),
+		)
+	}
+
+	bufLen := 32 * 1024 // original/default bufSize
+	if rCfg.bufSize != 0 {
+		bufLen = rCfg.bufSize
+	}
+	// each concurrent copy needs its own buffer
+	bufPool := make(chan []byte, numWorkers)
+	allBufs := make([]byte, numWorkers*bufLen)
+	for i := range numWorkers {
+		// preallocate buffer for each worker
+		bufPool <- allBufs[i*bufLen : (i+1)*bufLen : (i+1)*bufLen]
+	}
+
+	eg, egCtx := errgroup.WithContext(ctx)
+	eg.SetLimit(min(numWorkers, len(jobs)))
+
+	for _, job := range jobs {
+		// stop processing once a copy has failed
+		if egCtx.Err() != nil {
+			break
+		}
+
+		eg.Go(func() error {
+			if err := os.MkdirAll(filepath.Dir(job.dst), os.ModeDir|0o700); err != nil {
+				return errors.Wrapf(err, "create path %s", filepath.Dir(job.dst))
+			}
+			// directory-only entry: nothing to copy.
+			if len(job.ops) == 0 {
+				lg.Info(
+					"create dir",
+					zap.String("dir-name", filepath.Dir(job.dst)),
+				)
+				return nil
+			}
+
+			cpBuf := <-bufPool
+			defer func() { bufPool <- cpBuf }()
+
+			for _, op := range job.ops {
+				if err := egCtx.Err(); err != nil {
+					return err
+				}
+				if err := r.copyFile(lg, stg, rCfg, op.src, job.dst, op.fMeta, op.cmpr, cpBuf); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+
+	if err := eg.Wait(); err != nil {
+		return err
+	}
+	// the loop also stops when ctx is canceled, without any copy failing
+	return ctx.Err()
+}
+
+// copyFile copies file from the storage into local FS.
+func (r *PhysSvc) copyFile(
+	lg *zap.Logger,
+	stg storage.Storage,
+	rCfg *restoreCfg,
+	src, dst string,
+	fMeta backup.File,
+	cType compress.CompressionType,
+	cpbuf []byte,
+) error {
+	lg.Info(
+		"copying file",
+		zap.String("src", src),
+		zap.String("dst", dst),
+	)
+	sr, err := stg.SourceReader(src)
+	if err != nil {
+		return errors.Wrapf(err, "create source reader for <%s>", src)
+	}
+	defer sr.Close()
+
+	data, err := compress.Decompress(sr, cType)
+	if err != nil {
+		return errors.Wrapf(err, "decompress object %s", src)
+	}
+	defer data.Close()
+
+	fw, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE, fMeta.Fmode)
+	if err != nil {
+		return errors.Wrapf(err, "create/open destination file <%s>", dst)
+	}
+	defer fw.Close()
+
+	if fMeta.Off != 0 {
+		_, err := fw.Seek(fMeta.Off, io.SeekStart)
+		if err != nil {
+			return errors.Wrapf(err, "set file offset <%s>|%d", dst, fMeta.Off)
+		}
+	}
+
+	if rCfg.bufSize == 0 {
+		_, err = io.CopyBuffer(fw, data, cpbuf)
+	} else {
+		_, err = io.CopyBuffer(
+			struct{ io.Writer }{fw},
+			struct{ io.Reader }{data},
+			cpbuf,
+		)
+	}
+	if err != nil {
+		return errors.Wrapf(err, "copy file <%s>", dst)
+	}
+
+	if fMeta.Size != 0 {
+		err = fw.Truncate(fMeta.Size)
+		if err != nil {
+			return errors.Wrapf(err, "truncate file <%s>|%d", dst, fMeta.Size)
+		}
+	}
+	return nil
+}
+
+func (r *PhysSvc) prepareData(
+	ctx context.Context,
+	lg *zap.Logger,
+	mCfg *mongoCfg,
+	rCfg *restoreCfg,
+	bData *bcpData,
+) error {
+	err := r.startMongo(mCfg, rCfg, "--dbpath", mCfg.dbpath,
+		"--setParameter", "disableLogicalSessionCacheRefresh=true")
+	if err != nil {
+		return errors.Wrap(err, "start mongo")
+	}
+
+	c, err := tryConn(ctx, mCfg.tmpPort, path.Join(mCfg.dbpath, internalMongodLog))
+	if err != nil {
+		return errors.Wrap(err, "connect to mongo")
+	}
+
+	_, err = c.Database("local").Collection("replset.minvalid").DeleteMany(ctx, bson.D{})
+	if err != nil {
+		return errors.Wrap(err, "drop replset.minvalid")
+	}
+	_, err = c.Database("local").Collection("replset.oplogTruncateAfterPoint").DeleteMany(ctx, bson.D{})
+	if err != nil {
+		return errors.Wrap(err, "drop replset.oplogTruncateAfterPoint")
+	}
+	_, err = c.Database("local").Collection("replset.election").DeleteMany(ctx, bson.D{})
+	if err != nil {
+		return errors.Wrap(err, "drop replset.election")
+	}
+	_, err = c.Database("local").Collection("system.replset").DeleteMany(ctx, bson.D{})
+	if err != nil {
+		return errors.Wrap(err, "delete from system.replset")
+	}
+
+	_, err = c.Database("local").Collection("replset.minvalid").InsertOne(
+		ctx,
+		bson.M{"_id": bson.NewObjectID(), "t": -1, "ts": bson.Timestamp{0, 1}},
+	)
+	if err != nil {
+		return errors.Wrap(err, "insert to replset.minvalid")
+	}
+
+	lg.Debug("oplogTruncateAfterPoint", zap.Any("restoreTS", bData.restoreTS))
+	_, err = c.Database("local").
+		Collection("replset.oplogTruncateAfterPoint").
+		InsertOne(ctx,
+			bson.M{
+				"_id":                     "oplogTruncateAfterPoint",
+				"oplogTruncateAfterPoint": bData.restoreTS,
+			},
+		)
+	if err != nil {
+		return errors.Wrap(err, "set oplogTruncateAfterPoint")
+	}
+
+	return r.shutdown(ctx, lg, mCfg, rCfg, c)
+}
+
+func (r *PhysSvc) recoverStandaloneFromOplog(
+	ctx context.Context,
+	lg *zap.Logger,
+	mCfg *mongoCfg,
+	rCfg *restoreCfg,
+) error {
+	err := r.startMongo(mCfg, rCfg, "--dbpath", mCfg.dbpath,
+		"--setParameter", "recoverFromOplogAsStandalone=true",
+		"--setParameter", "takeUnstableCheckpointOnShutdown=true")
+	if err != nil {
+		return errors.Wrap(err, "start mongo")
+	}
+
+	c, err := tryConn(ctx, mCfg.tmpPort, path.Join(mCfg.dbpath, internalMongodLog))
+	if err != nil {
+		return errors.Wrap(err, "connect to mongo")
+	}
+
+	return r.shutdown(ctx, lg, mCfg, rCfg, c)
+}
+
+func (r *PhysSvc) resetRS(
+	ctx context.Context,
+	lg *zap.Logger,
+	mCfg *mongoCfg,
+	rCfg *restoreCfg,
+	bData *bcpData,
+) error {
+	err := r.startMongo(mCfg, rCfg, "--dbpath", mCfg.dbpath,
+		"--setParameter", "disableLogicalSessionCacheRefresh=true",
+		"--setParameter", "skipShardingConfigurationChecks=true")
+	if err != nil {
+		return errors.Wrap(err, "start mongo")
+	}
+
+	c, err := tryConn(ctx, mCfg.tmpPort, path.Join(mCfg.dbpath, internalMongodLog))
+	if err != nil {
+		return errors.Wrap(err, "connect to mongo")
+	}
+
+	if mCfg.configSvr {
+		_, err = c.Database("config").Collection("mongos").DeleteMany(ctx, bson.D{})
+		if err != nil {
+			return errors.Wrap(err, "drop config.mongos")
+		}
+		_, err = c.Database("config").Collection("lockpings").DeleteMany(ctx, bson.D{})
+		if err != nil {
+			return errors.Wrap(err, "drop config.lockpings")
+		}
+
+		cur, err := c.Database("config").Collection("shards").Find(ctx, bson.D{})
+		if err != nil {
+			return errors.Wrap(err, "find: config.shards")
+		}
+
+		var docs []struct {
+			I string         `bson:"_id"`
+			H string         `bson:"host"`
+			R map[string]any `bson:",inline"`
+		}
+		if err := cur.All(ctx, &docs); err != nil {
+			return errors.Wrap(err, "decode: config.shards")
+		}
+
+		sMap := r.getShardMapping(mCfg, rCfg, bData.bcp)
+		mapS := MakeRSMapFunc(sMap)
+		ms := []mongo.WriteModel{&mongo.DeleteManyModel{Filter: bson.D{}}}
+		for _, doc := range docs {
+			doc.I = mapS(doc.I)
+			doc.H = mCfg.shards[doc.I]
+			ms = append(ms, &mongo.InsertOneModel{Document: doc})
+		}
+
+		_, err = c.Database("config").Collection("shards").BulkWrite(ctx, ms)
+		if err != nil {
+			return errors.Wrap(err, "update config.shards")
+		}
+
+		// todo: enable this together with remapping feature
+		// if len(sMap) != 0 {
+		// 	r.lg.Debug("updating router config")
+		// 	if err := updateRouterTables(ctx, connect.UnsafeClient(c), sMap); err != nil {
+		// 		return errors.Wrap(err, "update router tables")
+		// 	}
+		// }
+	} else {
+		var currS string
+		for s, uri := range mCfg.shards {
+			rs, _, _ := strings.Cut(uri, "/")
+			if rs == mCfg.setName {
+				currS = s
+				break
+			}
+		}
+
+		_, err = c.Database("admin").Collection("system.version").UpdateOne(
+			ctx,
+			bson.D{{"_id", "shardIdentity"}},
+			bson.D{{"$set", bson.M{
+				"shardName":                 currS,
+				"configsvrConnectionString": mCfg.cfgConn,
+			}}},
+		)
+		if err != nil {
+			return errors.Wrap(err, "update shardIdentity in admin.system.version")
+		}
+	}
+
+	colls, err := c.Database("config").ListCollectionNames(ctx, bson.D{{"name", bson.M{"$regex": `^cache\.`}}})
+	if err != nil {
+		return errors.Wrap(err, "list cache collections")
+	}
+	for _, coll := range colls {
+		_, err := c.Database("config").Collection(coll).DeleteMany(ctx, bson.D{})
+		if err != nil {
+			return errors.Wrapf(err, "drop %q", coll)
+		}
+	}
+
+	const retry = 5
+	for i := 0; i < retry; i++ {
+		_, err = c.Database("config").Collection("system.sessions").DeleteMany(ctx, bson.D{})
+		if err == nil || !strings.Contains(err.Error(), "(BackgroundOperationInProgressForNamespace)") {
+			break
+		}
+		lg.Debug("drop config.system.sessions: BackgroundOperationInProgressForNamespace, retrying")
+		select {
+		case <-time.After(time.Second * time.Duration(i+1)):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if err != nil {
+		return errors.Wrap(err, "drop config.system.sessions")
+	}
+
+	_, err = c.Database("local").Collection("system.replset").DeleteMany(ctx, bson.D{})
+	if err != nil {
+		return errors.Wrap(err, "delete from system.replset")
+	}
+
+	_, err = c.Database("local").Collection("system.replset").InsertOne(ctx,
+		topo.RSConfig{
+			ID:       mCfg.rsConf.ID,
+			CSRS:     mCfg.configSvr,
+			Version:  1,
+			Members:  mCfg.rsConf.Members,
+			Settings: mCfg.rsConf.Settings,
+		},
+	)
+	if err != nil {
+		return errors.Wrapf(err, "update rs.member host to %s", mCfg.nodeName)
+	}
+
+	return r.shutdown(ctx, lg, mCfg, rCfg, c)
+}
+
+func (r *PhysSvc) getShardMapping(mCfg *mongoCfg, rCfg *restoreCfg, bcp *backup.BackupMeta) map[string]string {
+	source := make(map[string]string)
+	if bcp != nil && bcp.ShardRemap != nil {
+		for i := range bcp.Replsets {
+			rs := bcp.Replsets[i].Name
+			if s, ok := bcp.ShardRemap[rs]; ok {
+				source[rs] = s
+			}
+		}
+	}
+
+	mapRevRS := MakeReverseRSMapFunc(rCfg.rsMap)
+	rv := make(map[string]string)
+	for targetS, uri := range mCfg.shards {
+		targetRS, _, _ := strings.Cut(uri, "/")
+		sourceRS := mapRevRS(targetRS)
+		sourceS, ok := source[sourceRS]
+		if !ok {
+			sourceS = sourceRS
+		}
+		if sourceS != targetS {
+			rv[sourceS] = targetS
+		}
+	}
+
+	return rv
+}
+
+func (r *PhysSvc) startMongo(mCfg *mongoCfg, rCfg *restoreCfg, opts ...string) error {
+	// PBM-1779: disable TTL Monitor during restore (all mongod restarts)
+	opts = append(opts, []string{"--setParameter", "ttlMonitorEnabled=false"}...)
+
+	if mCfg.tmpConf == nil {
+		return errors.New("tmp mongod config is not set")
+	}
+	opts = append(opts, []string{"-f", mCfg.tmpConf.Name()}...)
+	opts = append(opts, []string{"--logpath", path.Join(mCfg.dbpath, internalMongodLog)}...)
+
+	errBuf := &bytes.Buffer{}
+	cmd := exec.Command(rCfg.mongod, opts...)
+
+	cmd.Stderr = errBuf
+	err := cmd.Start()
+	if err != nil {
+		return err
+	}
+
+	done := make(chan struct{})
+	mCfg.tmpMongod, mCfg.tmpMongodDone = cmd.Process, done
+
+	// release process resources
+	go func() {
+		err := cmd.Wait()
+		close(done)
+		if err != nil {
+			slog.Printf("mongod process: %v, %s", err, errBuf)
+			mlog := path.Join(mCfg.dbpath, internalMongodLog)
+			f, err := os.Open(mlog)
+			if err != nil {
+				slog.Printf("open mongod log %s: %v", mlog, err)
+				return
+			}
+			buf, err := io.ReadAll(f)
+			if err != nil {
+				slog.Printf("read mongod log %s: %v", mlog, err)
+				return
+			}
+			slog.Printf("mongod log:\n%s", buf)
+		}
+	}()
+	return nil
+}
+
+// Tries to connect to mongo n times, timeout is applied for each try.
+// If a try is unsuccessful, it will check the mongo logs and retry if
+// there are no errors or fatals.
+func tryConn(ctx context.Context, port int, logpath string) (*mongo.Client, error) {
+	type mlog struct {
+		T struct {
+			Date string `json:"$date"`
+		} `json:"t"`
+		S   string `json:"s"`
+		Msg string `json:"msg"`
+	}
+
+	var cn *mongo.Client
+	var err error
+	host := fmt.Sprintf("mongodb://localhost:%d", port)
+	for i := 0; i < tryConnCount; i++ {
+		cn, err = connect.MongoConnect(ctx, host,
+			connect.AppName("pbm-physical-restore"),
+			connect.Direct(true),
+			connect.WriteConcern(writeconcern.W1()),
+			connect.ConnectTimeout(time.Second*120),
+			connect.ServerSelectionTimeout(tryConnTimeout),
+		)
+		if err == nil {
+			return cn, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+
+		f, ferr := os.Open(logpath)
+		if ferr != nil {
+			return nil, errors.Errorf("open logs: %v, connect err: %v", ferr, err)
+		}
+		defer f.Close()
+
+		dec := json.NewDecoder(f)
+		for {
+			var m mlog
+			if derr := dec.Decode(&m); errors.Is(derr, io.EOF) {
+				break
+			} else if derr != nil {
+				return nil, errors.Errorf("decode logs: %v, connect err: %v", derr, err)
+			}
+			if m.S == "E" || m.S == "F" {
+				return nil, errors.Errorf("mongo failed with [%s] %s / %s, connect err: %v", m.S, m.Msg, m.T.Date, err)
+			}
+		}
+	}
+
+	return nil, errors.Errorf("failed to  connect after %d tries: %v", tryConnCount, err)
+}
+
+func (r *PhysSvc) shutdown(
+	ctx context.Context,
+	lg *zap.Logger,
+	mCfg *mongoCfg,
+	rCfg *restoreCfg,
+	c *mongo.Client,
+) error {
+	timeout := rCfg.mongodShutdownTimeout
+	err := shutdownImpl(ctx, c, mCfg.dbpath, false, mCfg.tmpPort, timeout)
+	if err != nil {
+		if strings.Contains(err.Error(), "ConflictingOperationInProgress") {
+			lg.Warn(
+				"try force shutdown",
+				zap.NamedError("reason", err),
+			)
+			err = shutdownImpl(ctx, c, mCfg.dbpath, true, mCfg.tmpPort, timeout)
+			return errors.Wrap(err, "force shutdown mongo")
+		}
+
+		return errors.Wrap(err, "shutdown mongo") // unexpected
+	}
+
+	return nil
+}
+
+func shutdownImpl(
+	ctx context.Context,
+	c *mongo.Client,
+	dbpath string,
+	force bool,
+	port int,
+	timeout time.Duration,
+) error {
+	res := c.Database("admin").RunCommand(
+		ctx,
+		bson.D{{"shutdown", 1}, {"force", force}},
+	)
+	err := res.Err()
+	if err != nil && !strings.Contains(err.Error(), "connection closed unexpectedly by the other side") {
+		return errors.Wrapf(err, "run shutdown (force: %v)", force)
+	}
+
+	err = waitMgoShutdown(dbpath, timeout)
+	if err != nil {
+		return errors.Wrap(err, "wait mongod shutdown")
+	}
+	err = waitMgoFreePort(port)
+	if err != nil {
+		return errors.Wrap(err, "wait mongod free port")
+	}
+
+	return nil
+}
+
+// waitMgoShutdown waits until mongod releases mongod.lock file within dbpath dir.
+// In case of timeout or unexpected error it'll return error.
+func waitMgoShutdown(dbpath string, timeout time.Duration) error {
+	tk := time.NewTicker(time.Second)
+	defer tk.Stop()
+
+	to := time.After(timeout)
+
+	for {
+		select {
+		case <-tk.C:
+			f, err := os.Stat(path.Join(dbpath, mongofslock))
+			if err != nil {
+				return errors.Wrapf(err, "check for lock file %s", path.Join(dbpath, mongofslock))
+			}
+
+			if f.Size() == 0 {
+				return nil
+			}
+
+		case <-to:
+			return errors.Errorf("timeout (%s) during waiting for lock file %s",
+				timeout,
+				path.Join(dbpath, mongofslock),
+			)
+		}
+	}
+}
+
+// waitMgoFreePort waits for port p to be free.
+// It case of timeout it'll return error.
+func waitMgoFreePort(p int) error {
+	tk := time.NewTicker(time.Second)
+	defer tk.Stop()
+
+	to := time.After(mongodPortTimeout)
+
+	for {
+		select {
+		case <-tk.C:
+			ln, err := net.Listen("tcp", ":"+strconv.Itoa(p))
+			if err == nil {
+				ln.Close()
+				return nil
+			}
+
+		case <-to:
+			return errors.Errorf("timeout during waiting for mongod free port %d", p)
+		}
+	}
+}
+
+// doFullCleanup is node's cleanup strategy for deleting the whole dbpath.
+// It doesn't accept context because it must also run after the restore is canceled.
+func (r *PhysSvc) doFullCleanup(lg *zap.Logger, mCfg *mongoCfg) error {
+	lg.Warn("apply full cleanup strategy")
+	// mongod must not write into dbpath while it's being removed
+	if err := killTmpMongod(mCfg); err != nil {
+		return errors.Wrap(err, "kill tmp mongod")
+	}
+
+	err := removeAll(lg, mCfg.dbpath, getInternalLogFileSkipRule())
+	if err != nil {
+		return errors.Wrapf(err, "flush dbpath %s", mCfg.dbpath)
+	}
+
+	return nil
+}
+
+// killTmpMongod kills mongod started with startMongo, if it's still running,
+// and waits for it to exit. Its data can't be used afterwards.
+func killTmpMongod(mCfg *mongoCfg) error {
+	if mCfg.tmpMongod == nil {
+		return nil
+	}
+
+	err := mCfg.tmpMongod.Kill()
+	if err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return err
+	}
+
+	select {
+	case <-mCfg.tmpMongodDone:
+		return nil
+	case <-time.After(time.Minute):
+		return errors.New("timeout during waiting for tmp mongod to exit")
+	}
+}
+
+// removeAll removes all files and directories from specified dir.
+// It ignores files selected with filesSkipRules parameter.
+func removeAll(lg *zap.Logger, dir string, fileSkipRules ...fileSkipRule) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return errors.Wrap(err, "open dir")
+	}
+	defer d.Close()
+
+	names, err := d.Readdirnames(-1)
+	if err != nil {
+		return errors.Wrap(err, "read file names")
+	}
+	for _, n := range names {
+		if isFileToSkip(n, fileSkipRules...) {
+			continue
+		}
+		err = os.RemoveAll(filepath.Join(dir, n))
+		if err != nil {
+			return errors.Wrapf(err, "remove '%s'", n)
+		}
+		lg.Debug("remove path", zap.String("file", filepath.Join(dir, n)))
+	}
+	return nil
+}
+
+// isInternalMongoLog checks whether the file with the name f
+// is internal mongo log file
+func isInternalMongoLog(f string) bool {
+	return strings.HasPrefix(f, internalMongodLog)
+}
+
+type fileSkipRule func(string) bool
+
+// isFileToSkip for the given file name f and the given set of skip rules: skipRules,
+// function returns true if at least one rule is satisfied. In case when all rules
+// are false it returns false, which means that file shouldn't be skipped.
+func isFileToSkip(f string, skipRules ...fileSkipRule) bool {
+	for _, rule := range skipRules {
+		if rule(f) {
+			return true
+		}
+	}
+	return false
+}
+
+func getInternalLogFileSkipRule() fileSkipRule {
+	return func(f string) bool {
+		return isInternalMongoLog(f)
+	}
+}

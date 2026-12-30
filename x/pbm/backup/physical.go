@@ -29,11 +29,92 @@ import (
 	"github.com/percona/percona-backup-mongodb/x/pbm/version"
 )
 
-var ErrInvalidOptions = errors.New("invalid backup options")
+var (
+	ErrInvalidOptions = errors.New("invalid backup options")
 
-// ErrNotAttached is returned when an agent without MongoDB connections is
-// asked to run its part of a backup.
-var ErrNotAttached = errors.New("agent is not attached to mongod")
+	// ErrNotAttached is returned when an agent without MongoDB connections is
+	// asked to run its part of a backup.
+	ErrNotAttached = errors.New("agent is not attached to mongod")
+)
+
+const (
+	PhaseStarting        phasesync.Phase = "starting"
+	PhaseMetaCreated     phasesync.Phase = "metaCreated"
+	PhaseMetaRSCreated   phasesync.Phase = "metaCreatedRS"
+	PhaseBackupCursor    phasesync.Phase = "backupCursor"
+	PhaseBackupCursorExt phasesync.Phase = "backupCursorExt"
+	PhaseDone            phasesync.Phase = "done"
+)
+
+var phases = []phasesync.Phase{
+	PhaseStarting,
+	PhaseMetaCreated,
+	PhaseMetaRSCreated,
+	PhaseBackupCursor,
+	PhaseBackupCursorExt,
+	PhaseDone,
+}
+
+const (
+	// todo: expose this as config param
+	// barrierTTL is how long after an agent stops renewing its lease the rest
+	// of the group declares it lost.
+	barrierTTL = 10 * time.Second
+
+	// todo: get it from config
+	backupBufferSize = 10 * 1024
+
+	// defaultCompression is what a backup is compressed with when the client
+	// asks for no particular compression.
+	defaultCompression = compress.CompressionTypeNone
+
+	// defaultNumParallelFiles is how many files are uploaded at once
+	// when the client doesn't ask for a particular number.
+	defaultNumParallelFiles = 1
+)
+
+// PhysSvc is the physical backup service.
+// It orchestrates a physical backup:
+// - on the web API server, it starts the backup cluster-wide,
+// - every agent involved in backup executes backup core logic from Run method.
+type PhysSvc struct {
+	lg        *zap.Logger
+	ccDB      *clientv3.Client
+	repo      *Repo
+	statusSvc *status.Svc
+	configSvc *config.Svc
+	composer  *task.Composer
+
+	nodeConn *mongo.Client
+	leadConn connect.Client
+
+	agentID string
+}
+
+// NewPhysSvc creates the physical backup service.
+func NewPhysSvc(
+	lg *zap.Logger,
+	ccDB *clientv3.Client,
+	repo *Repo,
+	statusSvc *status.Svc,
+	configSvc *config.Svc,
+	composer *task.Composer,
+	nodeConn *mongo.Client,
+	leadConn connect.Client,
+	agentID string,
+) *PhysSvc {
+	return &PhysSvc{
+		lg:        lg.Named("backup"),
+		ccDB:      ccDB,
+		repo:      repo,
+		nodeConn:  nodeConn,
+		leadConn:  leadConn,
+		statusSvc: statusSvc,
+		configSvc: configSvc,
+		agentID:   agentID,
+		composer:  composer,
+	}
+}
 
 type Options struct {
 	Type             defs.BackupType          `json:"type"`
@@ -41,6 +122,16 @@ type Options struct {
 	CompressionLevel *int                     `json:"compression_level,omitempty"`
 	NumParallelFiles int32                    `json:"num_parallel_files,omitempty"`
 	Profile          string                   `json:"profile,omitempty"`
+}
+
+// Start begins a new physical backup and returns as soon as the work is delegated.
+// Backup itself runs on the agents.
+func (s *PhysSvc) Start(ctx context.Context, opts Options) (*task.Task, error) {
+	if err := opts.validate(); err != nil {
+		return nil, err
+	}
+
+	return s.composer.Backup(ctx, newBackupName(), opts)
 }
 
 func (o *Options) validate() error {
@@ -61,105 +152,11 @@ func (o *Options) validate() error {
 		return errors.Wrapf(ErrInvalidOptions,
 			"number of parallel files %d: must be positive", o.NumParallelFiles)
 	case o.NumParallelFiles == 0:
+		// todo: will this work if pbm's config is specified
 		o.NumParallelFiles = defaultNumParallelFiles
 	}
 
 	return nil
-}
-
-var phases = []phasesync.Phase{
-	PhaseStarting,
-	PhaseMetaCreated,
-	PhaseMetaRSCreated,
-	PhaseBackupCursor,
-	PhaseBackupCursorExt,
-	PhaseDone,
-}
-
-const (
-	PhaseStarting        phasesync.Phase = "starting"
-	PhaseMetaCreated     phasesync.Phase = "metaCreated"
-	PhaseMetaRSCreated   phasesync.Phase = "metaCreatedRS"
-	PhaseBackupCursor    phasesync.Phase = "backupCursor"
-	PhaseBackupCursorExt phasesync.Phase = "backupCursorExt"
-	PhaseDone            phasesync.Phase = "done"
-)
-
-const (
-	// barrierTTL is how long after an agent stops renewing its lease the rest
-	// of the group declares it lost.
-	barrierTTL = 10 * time.Second
-
-	// phasesPrefix is where the agents of a backup sync their phases.
-	phasesPrefix = "/pbm/tasks/phases/"
-)
-
-const (
-	// todo: get it from config
-	backupBufferSize = 10 * 1024
-)
-
-const (
-	// defaultCompression is what a backup is compressed with when the client
-	// asks for no particular compression.
-	defaultCompression = compress.CompressionTypeNone
-
-	// defaultNumParallelFiles is how many files are uploaded at once
-	// when the client doesn't ask for a particular number.
-	defaultNumParallelFiles = 1
-)
-
-// PhysSvc is the physical backup service.
-// It orchestrates a physical backup:
-// - on the web API server, it starts the backup cluster-wide,
-// - every agent involved in backup executes backup core logic from Run method.
-type PhysSvc struct {
-	lg      *zap.Logger
-	ccDB    *clientv3.Client
-	repo    *Repo
-	agentID string
-
-	nodeConn *mongo.Client
-	leadConn connect.Client
-
-	statusSvc *status.Svc
-	configSvc *config.Svc
-	composer  *task.Composer
-}
-
-// NewPhysSvc creates the physical backup service.
-func NewPhysSvc(
-	lg *zap.Logger,
-	ccDB *clientv3.Client,
-	repo *Repo,
-	nodeConn *mongo.Client,
-	leadConn connect.Client,
-	statusSvc *status.Svc,
-	configSvc *config.Svc,
-	agentID string,
-	composer *task.Composer,
-) *PhysSvc {
-	return &PhysSvc{
-		lg:        lg.Named("backup"),
-		ccDB:      ccDB,
-		repo:      repo,
-		nodeConn:  nodeConn,
-		leadConn:  leadConn,
-		statusSvc: statusSvc,
-		configSvc: configSvc,
-		agentID:   agentID,
-		composer:  composer,
-	}
-}
-
-// Start begins a new physical backup and returns as soon as the work is delegated.
-// Backup itself runs on the agents.
-func (s *PhysSvc) Start(ctx context.Context, opts Options) (*task.BackupTask, error) {
-	if err := opts.validate(); err != nil {
-		return nil, err
-	}
-
-	return s.composer.Backup(ctx, newBackupName(), opts)
 }
 
 // Run performs this agent's part (core) of the physical backup.
@@ -170,13 +167,13 @@ func (s *PhysSvc) Run(
 	isLeader bool,
 	rawOpts json.RawMessage,
 ) (err error) {
-	if s.nodeConn == nil || s.leadConn == nil {
-		return ErrNotAttached
-	}
-
 	lg := s.lg.With(zap.String("backup", name), zap.Bool("leader", isLeader))
 	lg.Info("running backup")
 	startTime := time.Now().UTC()
+
+	if s.nodeConn == nil || s.leadConn == nil {
+		return ErrNotAttached
+	}
 
 	opts := Options{}
 	if err := json.Unmarshal(rawOpts, &opts); err != nil {
@@ -189,14 +186,8 @@ func (s *PhysSvc) Run(
 	}
 	isSharded := agent.MongoInfo.Sharded
 
-	// todo: read this from status
-	mVer, err := version.GetMongoVersion(ctx, s.nodeConn)
-	if err != nil {
-		return errors.Wrap(err, "mongodb version")
-	}
-
 	b, err := phasesync.New(ctx, s.ccDB, phasesync.Options{
-		Prefix: phasePrefix(name),
+		Prefix: phasesync.TaskPrefix(name),
 		ID:     s.agentID,
 		Size:   groupSize,
 		Phases: phases,
@@ -211,7 +202,7 @@ func (s *PhysSvc) Run(
 		}
 	}()
 
-	pTS, err := s.advance(ctx, lg, b, PhaseStarting, isSharded, startTime)
+	pTS, err := b.AdvanceWithLog(ctx, lg, PhaseStarting, isSharded, startTime)
 	if err != nil {
 		return err
 	}
@@ -248,7 +239,15 @@ func (s *PhysSvc) Run(
 				balancer = topo.BalancerModeOn
 			}
 		}
-		err = s.initMeta(ctx, name, opts.Compression, balancer, startTime.Unix(), mVer)
+		err = s.initMeta(
+			ctx,
+			name,
+			opts.Compression,
+			balancer,
+			startTime.Unix(),
+			agent.MongoInfo.MongoVersion,
+			agent.MongoInfo.FCV,
+		)
 		if err != nil {
 			return errors.Wrap(err, "init meta")
 		}
@@ -264,7 +263,7 @@ func (s *PhysSvc) Run(
 		}
 	}()
 
-	pTS, err = s.advance(ctx, lg, b, PhaseMetaCreated, isSharded, pTS)
+	pTS, err = b.AdvanceWithLog(ctx, lg, PhaseMetaCreated, isSharded, pTS)
 	if err != nil {
 		return err
 	}
@@ -274,7 +273,7 @@ func (s *PhysSvc) Run(
 		Node:         agent.MongoInfo.Me,
 		PBMVersion:   version.Current().Version,
 		IsConfigSvr:  &agent.MongoInfo.ConfigSvr,
-		MongoVersion: mVer.VersionString,
+		MongoVersion: agent.MongoInfo.MongoVersion,
 		Status:       StatusInProgress,
 	}
 
@@ -299,6 +298,12 @@ func (s *PhysSvc) Run(
 		}
 	}()
 
+	// The status service has no version if the last read of the local mongod failed.
+	// Backup without the version can't be restored.
+	if agent.MongoInfo.MongoVersion == "" {
+		return errors.New("unknown mongodb version")
+	}
+
 	if isLeader && isSharded && balancer == topo.BalancerModeOn {
 		if err = s.stopBalancer(ctx, lg); err != nil {
 			return errors.Wrap(err, "stop balancer")
@@ -314,7 +319,7 @@ func (s *PhysSvc) Run(
 		}
 	}()
 
-	pTS, err = s.advance(ctx, lg, b, PhaseMetaRSCreated, isSharded, pTS)
+	pTS, err = b.AdvanceWithLog(ctx, lg, PhaseMetaRSCreated, isSharded, pTS)
 	if err != nil {
 		return err
 	}
@@ -361,7 +366,7 @@ func (s *PhysSvc) Run(
 		return errors.Wrap(err, "update metadata")
 	}
 
-	pTS, err = s.advance(ctx, lg, b, PhaseBackupCursor, isSharded, pTS)
+	pTS, err = b.AdvanceWithLog(ctx, lg, PhaseBackupCursor, isSharded, pTS)
 	if err != nil {
 		return err
 	}
@@ -394,7 +399,7 @@ func (s *PhysSvc) Run(
 	} else {
 		data = append(data, *stgb)
 	}
-	pTS, err = s.advance(ctx, lg, b, PhaseBackupCursorExt, isSharded, pTS)
+	pTS, err = b.AdvanceWithLog(ctx, lg, PhaseBackupCursorExt, isSharded, pTS)
 	if err != nil {
 		return err
 	}
@@ -413,7 +418,7 @@ func (s *PhysSvc) Run(
 		return errors.Wrap(err, "set RS done status")
 	}
 
-	_, err = s.advance(ctx, lg, b, PhaseDone, isSharded, pTS)
+	_, err = b.AdvanceWithLog(ctx, lg, PhaseDone, isSharded, pTS)
 	if err != nil {
 		return err
 	}
@@ -438,49 +443,14 @@ func (s *PhysSvc) Run(
 	return nil
 }
 
-// advance moves this agent to phase and blocks until the rest of the group reaches it.
-// It adds duration logging info for sharded cluster and RS.
-func (s *PhysSvc) advance(
-	ctx context.Context,
-	lg *zap.Logger,
-	b *phasesync.Barrier,
-	phase phasesync.Phase,
-	isSharded bool,
-	phaseStartTime time.Time,
-) (time.Time, error) {
-	workingD := time.Now().UTC().Sub(phaseStartTime)
-	lg = lg.With(zap.String("phase", string(phase)))
-	if isSharded {
-		lg.Info("advancing to phase, waiting for the group")
-	} else {
-		lg.Info("advancing to phase")
-	}
-
-	if err := b.Advance(ctx, phase); err != nil {
-		return time.Time{}, errors.Wrapf(err, "advance to %q", phase)
-	}
-
-	phaseD := time.Now().UTC().Sub(phaseStartTime)
-	waitD := phaseD - workingD
-	if isSharded {
-		lg.Info("phase reached",
-			zap.Duration("working", workingD),
-			zap.Duration("waiting", waitD),
-			zap.Duration("total", phaseD))
-	} else {
-		lg.Info("phase reached", zap.Duration("total", phaseD))
-	}
-
-	return time.Now().UTC(), nil
-}
-
 func (s *PhysSvc) initMeta(
 	ctx context.Context,
 	name string,
 	compression compress.CompressionType,
 	balancer topo.BalancerMode,
 	startTime int64,
-	mongoVer version.MongoVersion,
+	mongoVer string,
+	fcv string,
 ) error {
 	meta := &BackupMeta{
 		Type:        defs.PhysicalBackup,
@@ -492,16 +462,11 @@ func (s *PhysSvc) initMeta(
 		LastWriteTS:    bson.Timestamp{T: 1, I: 1},
 		FirstWriteTS:   bson.Timestamp{T: 1, I: 1},
 		PBMVersion:     version.Current().Version,
-		MongoVersion:   mongoVer.PSMDBVersion,
+		MongoVersion:   mongoVer,
+		FCV:            fcv,
 		BalancerStatus: balancer,
 		StartTime:      startTime,
 	}
-
-	fcv, err := version.GetFCV(ctx, s.nodeConn)
-	if err != nil {
-		return errors.Wrap(err, "get featureCompatibilityVersion")
-	}
-	meta.FCV = fcv
 
 	// todo: shards remap data
 
@@ -707,12 +672,6 @@ func (s *PhysSvc) setClusterSize(ctx context.Context, lg *zap.Logger, name strin
 	lg.Info("cluster total size", zap.Int64("size", size), zap.Int64("size_uncompressed", sizeUncompressed))
 
 	return s.repo.SetSize(ctx, name, size, sizeUncompressed)
-}
-
-// newBackupName renders a backup name for the given time.
-// phasePrefix is the namespace the agents of one backup sync their phases in.
-func phasePrefix(backupName string) string {
-	return phasesPrefix + backupName + "/"
 }
 
 func newBackupName() string {

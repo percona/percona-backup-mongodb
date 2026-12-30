@@ -61,6 +61,13 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+func TestTaskPrefix(t *testing.T) {
+	want := "/pbm/tasks/phases/2026-12-30T13:10:42Z/"
+	if got := TaskPrefix("2026-12-30T13:10:42Z"); got != want {
+		t.Fatalf("TaskPrefix: got %q, want %q", got, want)
+	}
+}
+
 func TestNew(t *testing.T) {
 	valid := Options{Prefix: "/test/TestNew/", ID: "rs0", Size: 1, Phases: backupPhases}
 
@@ -138,6 +145,14 @@ func TestNew(t *testing.T) {
 		want := int64(DefaultTTL.Seconds())
 		if resp.GrantedTTL != want {
 			t.Errorf("granted TTL: got %ds, want %ds", resp.GrantedTTL, want)
+		}
+	})
+
+	t.Run("join timeout falls back to the default", func(t *testing.T) {
+		b := newTestBarrier(t, testPrefix(t), "rs0", 1)
+
+		if b.joinTimeout != DefaultJoinTimeout {
+			t.Fatalf("join timeout: got %s, want %s", b.joinTimeout, DefaultJoinTimeout)
 		}
 	})
 
@@ -369,6 +384,77 @@ func TestAdvanceMemberLost(t *testing.T) {
 		}
 	})
 
+	t.Run("member left between two phases", func(t *testing.T) {
+		tests := []struct {
+			name         string
+			arrivesFirst bool
+		}{
+			{name: "peer arrived first at the previous phase", arrivesFirst: true},
+			{name: "peer arrived last at the previous phase", arrivesFirst: false},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				prefix := testPrefix(t)
+				b := newTestBarrier(t, prefix, "rs0", 2)
+				quitter := newBarrier(t, prefix, "rs1", 2)
+
+				first, last := quitter, b
+				if tt.arrivesFirst {
+					first, last = b, quitter
+				}
+				firstReleased := advanceAsync(t, first, "preparing")
+				// let it find the group incomplete and start watching
+				select {
+				case err := <-firstReleased:
+					t.Fatalf("Advance returned before the group was complete: %v", err)
+				case <-time.After(waitTimeout):
+				}
+				lastReleased := advanceAsync(t, last, "preparing")
+				mustRelease(t, firstReleased, "Advance(preparing) of the first member")
+				mustRelease(t, lastReleased, "Advance(preparing) of the last member")
+
+				// Nobody watches at this point, so the peer can only find out from the
+				// missing record.
+				if err := quitter.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+
+				select {
+				case err := <-advanceAsync(t, b, "starting"):
+					if !errors.Is(err, ErrMemberLost) {
+						t.Fatalf("Advance: got %v, want ErrMemberLost", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("Advance did not report the lost member")
+				}
+			})
+		}
+	})
+
+	// The first phase was given up before the group was complete, so the missing
+	// member may still be booting.
+	t.Run("member is waited for if the group was never complete", func(t *testing.T) {
+		prefix := testPrefix(t)
+		b := newTestBarrier(t, prefix, "rs0", 2)
+
+		ctx, cancel := context.WithTimeout(t.Context(), waitTimeout)
+		defer cancel()
+		if err := b.Advance(ctx, "preparing"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Advance: got %v, want context.DeadlineExceeded", err)
+		}
+
+		released := advanceAsync(t, b, "starting")
+		select {
+		case err := <-released:
+			t.Fatalf("Advance returned for a member that never started: %v", err)
+		case <-time.After(waitTimeout):
+		}
+
+		joinMember(t, prefix, "rs1", "starting")
+
+		mustRelease(t, released, "Advance")
+	})
+
 	// Clearing a barrier is no license to leave: the member is still needed for
 	// the phases after it, and its key is gone for good.
 	t.Run("member dies after clearing this barrier", func(t *testing.T) {
@@ -414,6 +500,46 @@ func TestAdvanceMemberLost(t *testing.T) {
 		joinMember(t, prefix, "rs1", "preparing")
 
 		mustRelease(t, released, "Advance")
+	})
+}
+
+func TestAdvanceJoinTimeout(t *testing.T) {
+	t.Run("member that never joins is given up on", func(t *testing.T) {
+		prefix := testPrefix(t)
+		b := newTestBarrier(t, prefix, "rs0", 3)
+		b.joinTimeout = waitTimeout
+		joinMember(t, prefix, "rs1", "preparing")
+
+		select {
+		case err := <-advanceAsync(t, b, "preparing"):
+			if !errors.Is(err, ErrJoinTimeout) {
+				t.Fatalf("Advance: got %v, want ErrJoinTimeout", err)
+			}
+			if !strings.Contains(err.Error(), "2 of 3 members") {
+				t.Fatalf("Advance: got %q, want the number of members in it", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Advance did not give up on the missing member")
+		}
+	})
+
+	t.Run("later phases are not limited", func(t *testing.T) {
+		prefix := testPrefix(t)
+		b := newTestBarrier(t, prefix, "rs0", 2)
+		b.joinTimeout = waitTimeout
+		lease := joinMember(t, prefix, "rs1", "preparing")
+
+		mustRelease(t, advanceAsync(t, b, "preparing"), "Advance(preparing)")
+
+		released := advanceAsync(t, b, "starting")
+		select {
+		case err := <-released:
+			t.Fatalf("Advance returned while the member was still working: %v", err)
+		case <-time.After(3 * waitTimeout):
+		}
+
+		announce(t, prefix, "rs1", "starting", lease)
+		mustRelease(t, released, "Advance(starting)")
 	})
 }
 
@@ -506,6 +632,124 @@ func TestAdvanceSelfLost(t *testing.T) {
 	case <-time.After(waitTimeout):
 		t.Fatal("Advance did not report the expired session")
 	}
+}
+
+func TestAdvanceUntilEnd(t *testing.T) {
+	t.Run("lost members", func(t *testing.T) {
+		tests := []struct {
+			name           string
+			lostBeforehand bool // rs1 is lost before AdvanceUntilEnd
+			lostMeanwhile  bool // rs1 is lost during AdvanceUntilEnd
+			rs2Leaves      bool // rs2 leaves instead of reaching the last phase
+			wantLost       int
+		}{
+			{name: "everyone finishes", wantLost: 0},
+			{name: "one lost while we wait", lostMeanwhile: true, wantLost: 1},
+			{name: "all lost while we wait", lostMeanwhile: true, rs2Leaves: true, wantLost: 2},
+			{name: "one lost before we arrive", lostBeforehand: true, wantLost: 1},
+			{name: "one lost before we arrive, the other one later", lostBeforehand: true, rs2Leaves: true, wantLost: 2},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				prefix := testPrefix(t)
+				rs1 := joinMember(t, prefix, "rs1", "running")
+				rs2 := joinMember(t, prefix, "rs2", "running")
+				b := newTestBarrier(t, prefix, "rs0", 3)
+				mustRelease(t, advanceAsync(t, b, "running"), "Advance(running)")
+
+				if tt.lostBeforehand {
+					revoke(t, rs1)
+				}
+				released := advanceUntilEndAsync(t, b, "done")
+				mustWait(t, released)
+
+				switch {
+				case tt.lostMeanwhile:
+					revoke(t, rs1)
+					mustWait(t, released)
+				case !tt.lostBeforehand:
+					announce(t, prefix, "rs1", "done", rs1)
+					// it's finished, so its record may lapse
+					revoke(t, rs1)
+					mustWait(t, released)
+				}
+
+				if tt.rs2Leaves {
+					revoke(t, rs2)
+				} else {
+					announce(t, prefix, "rs2", "done", rs2)
+				}
+
+				select {
+				case got := <-released:
+					if got.err != nil {
+						t.Fatalf("AdvanceUntilEnd: %v", got.err)
+					}
+					if got.lost != tt.wantLost {
+						t.Fatalf("lost members: got %d, want %d", got.lost, tt.wantLost)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("AdvanceUntilEnd did not return after everyone finished or left")
+				}
+			})
+		}
+	})
+
+	t.Run("everyone else is lost before we arrive", func(t *testing.T) {
+		prefix := testPrefix(t)
+		rs1 := joinMember(t, prefix, "rs1", "running")
+		b := newTestBarrier(t, prefix, "rs0", 2)
+		mustRelease(t, advanceAsync(t, b, "running"), "Advance(running)")
+		revoke(t, rs1)
+
+		select {
+		case got := <-advanceUntilEndAsync(t, b, "done"):
+			if got.err != nil || got.lost != 1 {
+				t.Fatalf("AdvanceUntilEnd: got (%d, %v), want (1, nil)", got.lost, got.err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("AdvanceUntilEnd did not return")
+		}
+	})
+
+	t.Run("phase that is not the last one is rejected", func(t *testing.T) {
+		b := newTestBarrier(t, testPrefix(t), "rs0", 1)
+
+		if _, err := b.AdvanceUntilEnd(t.Context(), "running"); err == nil {
+			t.Fatal("AdvanceUntilEnd: got nil, want error")
+		}
+		// the rejected call must not announce anything
+		if err := b.Advance(t.Context(), "preparing"); err != nil {
+			t.Fatalf("Advance: %v", err)
+		}
+	})
+
+	t.Run("canceled context is an error", func(t *testing.T) {
+		prefix := testPrefix(t)
+		joinMember(t, prefix, "rs1", "running")
+		b := newTestBarrier(t, prefix, "rs0", 2)
+		mustRelease(t, advanceAsync(t, b, "running"), "Advance(running)")
+
+		ctx, cancel := context.WithTimeout(t.Context(), waitTimeout)
+		defer cancel()
+		if _, err := b.AdvanceUntilEnd(ctx, "done"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("AdvanceUntilEnd: got %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("member that never joins is given up on", func(t *testing.T) {
+		b := newTestBarrier(t, testPrefix(t), "rs0", 2)
+		b.joinTimeout = waitTimeout
+
+		select {
+		case got := <-advanceUntilEndAsync(t, b, "done"):
+			if !errors.Is(got.err, ErrJoinTimeout) {
+				t.Fatalf("AdvanceUntilEnd: got %v, want ErrJoinTimeout", got.err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("AdvanceUntilEnd did not give up on the missing member")
+		}
+	})
 }
 
 func TestAdvanceFinishedMemberLeaves(t *testing.T) {
@@ -617,6 +861,35 @@ func advanceAsync(t *testing.T, b *Barrier, phase Phase) <-chan error {
 	go func() { released <- b.Advance(ctx, phase) }()
 
 	return released
+}
+
+type untilEndResult struct {
+	lost int
+	err  error
+}
+
+func advanceUntilEndAsync(t *testing.T, b *Barrier, phase Phase) <-chan untilEndResult {
+	t.Helper()
+
+	released := make(chan untilEndResult, 1)
+	ctx := t.Context()
+	go func() {
+		lost, err := b.AdvanceUntilEnd(ctx, phase)
+		released <- untilEndResult{lost: lost, err: err}
+	}()
+
+	return released
+}
+
+// mustWait asserts that a pending AdvanceUntilEnd doesn't return yet.
+func mustWait(t *testing.T, released <-chan untilEndResult) {
+	t.Helper()
+
+	select {
+	case got := <-released:
+		t.Fatalf("AdvanceUntilEnd returned while a member was still working: (%d, %v)", got.lost, got.err)
+	case <-time.After(waitTimeout):
+	}
 }
 
 // mustRelease asserts that a pending Advance returns without error.

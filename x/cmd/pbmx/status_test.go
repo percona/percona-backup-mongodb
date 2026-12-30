@@ -299,6 +299,20 @@ func TestAgentHealth(t *testing.T) {
 			m:    status.AgentInfo{Alive: true, AgentStatus: status.SubsysStatus{Err: "conn refused"}},
 			want: "FAILED: conn refused",
 		},
+		{
+			name: "restore in progress",
+			m: status.AgentInfo{
+				Alive:       true,
+				RstMode:     true,
+				AgentStatus: status.SubsysStatus{Err: "restore in progress"},
+			},
+			want: "restore in progress",
+		},
+		{
+			name: "not alive during the restore",
+			m:    status.AgentInfo{RstMode: true},
+			want: "FAILED: agent is not alive",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

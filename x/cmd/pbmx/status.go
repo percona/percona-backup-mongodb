@@ -232,6 +232,8 @@ func agentHealth(m status.AgentInfo) string {
 	switch {
 	case !m.Alive:
 		return "FAILED: agent is not alive"
+	case m.RstMode:
+		return "restore in progress"
 	case !m.AgentStatus.OK:
 		return "FAILED: " + m.AgentStatus.Err
 	default:
