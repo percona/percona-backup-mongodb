@@ -1338,7 +1338,7 @@ func (r *PhysSvc) copyFiles(
 		return errors.Wrap(err, "plan copy")
 	}
 
-	numWorkers := rCfg.numParallelFiles
+	numWorkers := min(rCfg.numParallelFiles, len(jobs))
 	if numWorkers > 1 {
 		lg.Info(
 			"downloading data",
