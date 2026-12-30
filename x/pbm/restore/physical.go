@@ -45,21 +45,11 @@ import (
 
 var ErrInvalidOptions = errors.New("invalid restore options")
 
-// todo: put this into phasesync
-// phasePrefix is the namespace the agents of one backup sync their phases in.
-func phasePrefix(phaseName string) string {
-	return phasesPrefix + phaseName + "/"
-}
-
 const (
-	// todo: put this into phasesync
+	// todo: expose this as config param
 	// barrierTTL is how long after an agent stops renewing its lease the rest
 	// of the group declares it lost.
 	barrierTTL = 10 * time.Second
-
-	// todo: put this into phasesync
-	// phasesPrefix is where the agents of a backup sync their phases.
-	phasesPrefix = "/pbm/tasks/phases/"
 
 	defaultRSdbpath   = "/data/db"
 	defaultCSRSdbpath = "/data/configdb"
@@ -340,7 +330,7 @@ func (r *PhysSvc) Run(
 	}
 
 	b, err := phasesync.New(ctx, r.ccDB, phasesync.Options{
-		Prefix: phasePrefix(name),
+		Prefix: phasesync.TaskPrefix(name),
 		ID:     r.agentID,
 		Size:   groupSize,
 		Phases: phases,

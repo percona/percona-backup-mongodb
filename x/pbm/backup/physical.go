@@ -56,12 +56,10 @@ var phases = []phasesync.Phase{
 }
 
 const (
+	// todo: expose this as config param
 	// barrierTTL is how long after an agent stops renewing its lease the rest
 	// of the group declares it lost.
 	barrierTTL = 10 * time.Second
-
-	// phasesPrefix is where the agents of a backup sync their phases.
-	phasesPrefix = "/pbm/tasks/phases/"
 
 	// todo: get it from config
 	backupBufferSize = 10 * 1024
@@ -189,7 +187,7 @@ func (s *PhysSvc) Run(
 	isSharded := agent.MongoInfo.Sharded
 
 	b, err := phasesync.New(ctx, s.ccDB, phasesync.Options{
-		Prefix: phasePrefix(name),
+		Prefix: phasesync.TaskPrefix(name),
 		ID:     s.agentID,
 		Size:   groupSize,
 		Phases: phases,
@@ -674,11 +672,6 @@ func (s *PhysSvc) setClusterSize(ctx context.Context, lg *zap.Logger, name strin
 	lg.Info("cluster total size", zap.Int64("size", size), zap.Int64("size_uncompressed", sizeUncompressed))
 
 	return s.repo.SetSize(ctx, name, size, sizeUncompressed)
-}
-
-// phasePrefix is the namespace the agents of one backup sync their phases in.
-func phasePrefix(backupName string) string {
-	return phasesPrefix + backupName + "/"
 }
 
 func newBackupName() string {

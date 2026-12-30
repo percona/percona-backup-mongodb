@@ -61,6 +61,13 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+func TestTaskPrefix(t *testing.T) {
+	want := "/pbm/tasks/phases/2026-12-30T13:10:42Z/"
+	if got := TaskPrefix("2026-12-30T13:10:42Z"); got != want {
+		t.Fatalf("TaskPrefix: got %q, want %q", got, want)
+	}
+}
+
 func TestNew(t *testing.T) {
 	valid := Options{Prefix: "/test/TestNew/", ID: "rs0", Size: 1, Phases: backupPhases}
 

@@ -21,12 +21,16 @@ var (
 	ErrJoinTimeout = errors.New("timeout waiting for members to join init phase")
 )
 
+// todo: expose this as config param
 // DefaultTTL is how long after a member stops renewing its lease it is declared lost.
 const DefaultTTL = 10 * time.Second
 
 // todo: expose this as config param
 // DefaultJoinTimeout is how long a member waits on the first phase for the whole group to join.
 const DefaultJoinTimeout = 10 * time.Minute
+
+// phasesPrefix is etcd prefix key where the agents of a task sync their phases.
+const phasesPrefix = "/pbm/tasks/phases/"
 
 type Phase string
 
@@ -63,6 +67,11 @@ type Options struct {
 	TTL time.Duration
 	// JoinTimeout defaults to DefaultJoinTimeout
 	JoinTimeout time.Duration
+}
+
+// TaskPrefix is the namespace the agents of one task, e.g. backup or restore, sync their phases in.
+func TaskPrefix(taskName string) string {
+	return phasesPrefix + taskName + "/"
 }
 
 // New creates Barrier for specified opts.
