@@ -738,8 +738,10 @@ func (o *OplogRestore) handleOp(oe db.Oplog) error {
 }
 
 func (o *OplogRestore) setPreserveUUID(oe db.Oplog) error {
-	// optimization - not to parse namespace if it remains the same
-	if o.cnamespase != oe.Namespace {
+	// optimization - not to parse namespace if it remains the same.
+	// Command ops share "<db>.$cmd" across different target collections,
+	// so they must always be evaluated.
+	if oe.Operation == "c" || o.cnamespase != oe.Namespace {
 		o.preserveUUID = true
 
 		// if this is a create operation, the namespace would be
