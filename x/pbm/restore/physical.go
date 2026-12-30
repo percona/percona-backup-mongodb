@@ -161,18 +161,20 @@ func NewPhysSvc(
 
 // mongoCfg contains tmp state for mongod and cluster config during the restore.
 type mongoCfg struct {
+	setName   string
+	nodeName  string // host:port of the node within the replset config
+	configSvr bool   // node belongs to the config server replset
+
 	dbpath  string
-	tmpPort int // an ephemeral port to restart mongod on during the restore
-	tmpConf *os.File
-	rsConf  *topo.RSConfig    // original replset config
+	rsConf  *topo.RSConfig // original replset config
+	secOpts *topo.MongodOptsSec
 	shards  map[string]string // original shards list on config server
 	cfgConn string            // shardIdentity configsvrConnectionString
-	secOpts *topo.MongodOptsSec
 
+	tmpPort       int // an ephemeral port to restart mongod on during the restore
+	tmpConf       *os.File
 	tmpMongod     *os.Process   // the last mongod started on tmpPort
 	tmpMongodDone chan struct{} // closed when tmpMongod exits
-
-	nodeInfo *topo.NodeInfo
 }
 
 // bcpData tmp state for backup being restored.
@@ -432,7 +434,7 @@ func (r *PhysSvc) Run(
 		zap.String("path", cfg.Storage.Path()),
 	)
 
-	mCfg, err := r.initMongodOpts(ctx)
+	mCfg, err := r.initMongodOpts(ctx, &agent.MongoInfo)
 	if err != nil {
 		return err
 	}
@@ -601,11 +603,9 @@ func (r *PhysSvc) writeMeta(
 	return nil
 }
 
-func (r *PhysSvc) initMongodOpts(ctx context.Context) (*mongoCfg, error) {
-	// todo: maybe remove nodeInfo
-	nodeInfo, err := topo.GetNodeInfoExt(ctx, r.nodeConn)
-	if err != nil {
-		return nil, errors.Wrap(err, "get node info")
+func (r *PhysSvc) initMongodOpts(ctx context.Context, mongoInfo *status.MongoInfo) (*mongoCfg, error) {
+	if mongoInfo.SetName == "" {
+		return nil, errors.New("undefined replica set")
 	}
 
 	opts, err := topo.GetMongodOpts(ctx, r.nodeConn, nil)
@@ -614,11 +614,9 @@ func (r *PhysSvc) initMongodOpts(ctx context.Context) (*mongoCfg, error) {
 	}
 	dbpath := opts.Storage.DBpath
 	if dbpath == "" {
-		switch nodeInfo.ReplsetRole() {
-		case topo.RoleConfigSrv:
+		dbpath = defaultRSdbpath
+		if mongoInfo.ConfigSvr {
 			dbpath = defaultCSRSdbpath
-		default:
-			dbpath = defaultRSdbpath
 		}
 	}
 
@@ -633,7 +631,7 @@ func (r *PhysSvc) initMongodOpts(ctx context.Context) (*mongoCfg, error) {
 
 	var shards map[string]string
 	var cfgConn string
-	if nodeInfo.IsSharded() {
+	if mongoInfo.Sharded {
 		ss, err := topo.ClusterMembers(ctx, r.leadConn.MongoClient())
 		if err != nil {
 			return nil, errors.Wrap(err, "get shards")
@@ -644,16 +642,12 @@ func (r *PhysSvc) initMongodOpts(ctx context.Context) (*mongoCfg, error) {
 			shards[s.ID] = s.Host
 		}
 
-		if nodeInfo.ReplsetRole() != topo.RoleConfigSrv {
+		if !mongoInfo.ConfigSvr {
 			cfgConn, err = topo.ConfSvrConn(ctx, r.nodeConn)
 			if err != nil {
 				return nil, errors.Wrap(err, "get configsvrConnectionString")
 			}
 		}
-	}
-
-	if nodeInfo.SetName == "" {
-		return nil, errors.New("undefined replica set")
 	}
 
 	tmpPort, err := peekTmpPort(opts.Net.Port)
@@ -662,13 +656,15 @@ func (r *PhysSvc) initMongodOpts(ctx context.Context) (*mongoCfg, error) {
 	}
 
 	return &mongoCfg{
-		dbpath:   dbpath,
-		tmpPort:  tmpPort,
-		rsConf:   rsConf,
-		shards:   shards,
-		cfgConn:  cfgConn,
-		secOpts:  opts.Security,
-		nodeInfo: nodeInfo,
+		setName:   mongoInfo.SetName,
+		nodeName:  mongoInfo.Me,
+		configSvr: mongoInfo.ConfigSvr,
+		dbpath:    dbpath,
+		tmpPort:   tmpPort,
+		rsConf:    rsConf,
+		shards:    shards,
+		cfgConn:   cfgConn,
+		secOpts:   opts.Security,
 	}, nil
 }
 
@@ -681,7 +677,7 @@ func (r *PhysSvc) resolveCfgParams(mCfg *mongoCfg, cfg *config.Config, opts *Opt
 		if cfg.Restore.MongodLocation != "" {
 			mongod = cfg.Restore.MongodLocation
 		}
-		if m, ok := cfg.Restore.MongodLocationMap[mCfg.nodeInfo.Me]; ok {
+		if m, ok := cfg.Restore.MongodLocationMap[mCfg.nodeName]; ok {
 			mongod = m
 		}
 		if cfg.Restore.NumParallelFiles > 0 {
@@ -768,29 +764,6 @@ func (r *PhysSvc) prepareBackup(
 		return nil, errors.Wrap(err, "get data for restore")
 	}
 
-	// todo: not necessary probably
-	s, err := topo.ClusterMembers(ctx, r.leadConn.MongoClient())
-	if err != nil {
-		return nil, errors.Wrap(err, "get cluster members")
-	}
-
-	// todo: write this validation simpler
-	mapRevRS := MakeReverseRSMapFunc(rCfg.rsMap)
-	fl := make(map[string]topo.Shard, len(s))
-	for _, rs := range s {
-		fl[mapRevRS(rs.RS)] = rs
-	}
-
-	var nors []string
-	for _, sh := range bcp.Replsets {
-		if _, ok := fl[sh.Name]; !ok {
-			nors = append(nors, sh.Name)
-		}
-	}
-	if len(nors) > 0 {
-		return nil, errors.Errorf("extra/unknown replica set found in the backup: %s", strings.Join(nors, ","))
-	}
-
 	return &bcpData{
 		bcp:       bcp,
 		files:     bcpFiles,
@@ -864,7 +837,7 @@ func (r *PhysSvc) resolveBcpFiles(
 	rCfg *restoreCfg,
 	bcp *backup.BackupMeta,
 ) ([]files, int64, error) {
-	setName := MakeReverseRSMapFunc(rCfg.rsMap)(mCfg.nodeInfo.SetName)
+	setName := MakeReverseRSMapFunc(rCfg.rsMap)(mCfg.setName)
 	rs := getRS(bcp, setName)
 	if rs == nil {
 		return nil, 0, errors.Errorf("no data in the backup for the replica set %s", setName)
@@ -1090,7 +1063,7 @@ func (r *PhysSvc) authEnabled(ctx context.Context) (bool, error) {
 func (r *PhysSvc) setTmpConf(mCfg *mongoCfg, rCfg *restoreCfg, bData *bcpData) error {
 	opts := &topo.MongodOpts{}
 	opts.Storage = *topo.NewMongodOptsStorage()
-	setName := MakeReverseRSMapFunc(rCfg.rsMap)(mCfg.nodeInfo.SetName)
+	setName := MakeReverseRSMapFunc(rCfg.rsMap)(mCfg.setName)
 	if rs := getRS(bData.bcp, setName); rs != nil && rs.MongodOpts != nil {
 		opts.Storage = rs.MongodOpts.Storage
 	}
@@ -1337,7 +1310,7 @@ func (r *PhysSvc) copyFiles(
 	rCfg *restoreCfg,
 	bData *bcpData,
 ) error {
-	setName := MakeReverseRSMapFunc(rCfg.rsMap)(mCfg.nodeInfo.SetName)
+	setName := MakeReverseRSMapFunc(rCfg.rsMap)(mCfg.setName)
 	jobs := r.planCopyFiles(mCfg, bData, setName)
 
 	numWorkers := rCfg.numParallelFiles
@@ -1565,7 +1538,7 @@ func (r *PhysSvc) resetRS(
 		return errors.Wrap(err, "connect to mongo")
 	}
 
-	if mCfg.nodeInfo.IsConfigSrv() {
+	if mCfg.configSvr {
 		_, err = c.Database("config").Collection("mongos").DeleteMany(ctx, bson.D{})
 		if err != nil {
 			return errors.Wrap(err, "drop config.mongos")
@@ -1614,7 +1587,7 @@ func (r *PhysSvc) resetRS(
 		var currS string
 		for s, uri := range mCfg.shards {
 			rs, _, _ := strings.Cut(uri, "/")
-			if rs == mCfg.nodeInfo.SetName {
+			if rs == mCfg.setName {
 				currS = s
 				break
 			}
@@ -1669,14 +1642,14 @@ func (r *PhysSvc) resetRS(
 	_, err = c.Database("local").Collection("system.replset").InsertOne(ctx,
 		topo.RSConfig{
 			ID:       mCfg.rsConf.ID,
-			CSRS:     mCfg.nodeInfo.IsConfigSrv(),
+			CSRS:     mCfg.configSvr,
 			Version:  1,
 			Members:  mCfg.rsConf.Members,
 			Settings: mCfg.rsConf.Settings,
 		},
 	)
 	if err != nil {
-		return errors.Wrapf(err, "update rs.member host to %s", mCfg.nodeInfo.Me)
+		return errors.Wrapf(err, "update rs.member host to %s", mCfg.nodeName)
 	}
 
 	return r.shutdown(ctx, lg, mCfg, rCfg, c)

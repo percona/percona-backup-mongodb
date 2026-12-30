@@ -345,7 +345,7 @@ func TestPrepareBackup(t *testing.T) {
 func TestResolveBcpFiles(t *testing.T) {
 	lg := zap.NewNop()
 	const rsName = "rs0"
-	mCfg := &mongoCfg{nodeInfo: &topo.NodeInfo{SetName: rsName}}
+	mCfg := &mongoCfg{setName: rsName}
 
 	t.Run("physical backup", func(t *testing.T) {
 		t.Run("files are read from the filelist", func(t *testing.T) {
@@ -576,7 +576,7 @@ func TestResolveBcpFiles(t *testing.T) {
 	t.Run("real backups", func(t *testing.T) {
 		env := newBcpEnv(t)
 		env.loadBackups(t, "testdata/backups", "physical", "inc-base", "inc-1", "inc-2")
-		mCfg := &mongoCfg{nodeInfo: &topo.NodeInfo{SetName: "rs2"}}
+		mCfg := &mongoCfg{setName: "rs2"}
 
 		type entry struct {
 			bcpName  string
@@ -638,7 +638,7 @@ func TestResolveBcpFiles(t *testing.T) {
 
 func TestResolveCfgParams(t *testing.T) {
 	const me = "rs1-node1:27017"
-	mCfg := &mongoCfg{nodeInfo: &topo.NodeInfo{Me: me}}
+	mCfg := &mongoCfg{nodeName: me}
 
 	physSvc := &PhysSvc{}
 
@@ -940,10 +940,10 @@ func TestSetTmpConf(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("TMPDIR", t.TempDir())
 			mCfg := &mongoCfg{
-				dbpath:   dbpath,
-				tmpPort:  port,
-				secOpts:  tc.secOpts,
-				nodeInfo: &topo.NodeInfo{SetName: rsName},
+				dbpath:  dbpath,
+				tmpPort: port,
+				secOpts: tc.secOpts,
+				setName: rsName,
 			}
 			bData := &bcpData{bcp: &backup.BackupMeta{Replsets: tc.replsets}}
 
@@ -1050,7 +1050,7 @@ func TestRestoreData(t *testing.T) {
 				t.Fatalf("write backup file: %v", err)
 			}
 
-			mCfg := &mongoCfg{dbpath: dbpath, nodeInfo: &topo.NodeInfo{SetName: rsName}}
+			mCfg := &mongoCfg{dbpath: dbpath, setName: rsName}
 			bData := &bcpData{files: []files{{
 				BcpName: bcpName,
 				Cmpr:    compress.CompressionTypeNone,
@@ -1081,7 +1081,7 @@ func TestRestoreData(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dbpath, "first.wt"), []byte("data"), 0o600); err != nil {
 			t.Fatalf("write file: %v", err)
 		}
-		mCfg := &mongoCfg{dbpath: dbpath, nodeInfo: &topo.NodeInfo{SetName: rsName}}
+		mCfg := &mongoCfg{dbpath: dbpath, setName: rsName}
 		bData := &bcpData{files: []files{{BcpName: bcpName, Data: []backup.File{{Name: "first.wt"}}}}}
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
@@ -1208,7 +1208,7 @@ func TestCopyFiles(t *testing.T) {
 				saveFile(t, stg, path.Join(bcpName, rsName, name), strings.NewReader("data"), set.Cmpr)
 				set.Data = append(set.Data, backup.File{Name: name, Fmode: 0o600})
 			}
-			mCfg := &mongoCfg{dbpath: t.TempDir(), nodeInfo: &topo.NodeInfo{SetName: rsName}}
+			mCfg := &mongoCfg{dbpath: t.TempDir(), setName: rsName}
 			bData := &bcpData{files: []files{set}}
 
 			physSvc := &PhysSvc{}
