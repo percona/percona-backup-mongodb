@@ -46,6 +46,8 @@ const (
 type FileInfo struct {
 	Name string // with path
 	Size int64
+	// NeedsStat marks a list entry that cannot satisfy a FileStat call.
+	NeedsStat bool
 }
 
 type Storage interface {

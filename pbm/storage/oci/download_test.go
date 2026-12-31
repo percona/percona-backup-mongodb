@@ -119,6 +119,35 @@ func TestFileStatNotFoundReturnsEmptyFileInfo(t *testing.T) {
 	assert.Equal(t, storage.FileInfo{}, inf)
 }
 
+func TestListFileStatEligibility(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sse  SSE
+	}{
+		{name: "default"},
+		{name: "customer key", sse: testSSECustomerConfig()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig(testPrivateKey(t))
+			cfg.ServerSideEncryption = tc.sse
+			client, err := configureClient(cfg)
+			require.NoError(t, err)
+			client.HTTPClient = &statusTestHTTPClient{
+				status: http.StatusOK,
+				body:   `{"objects":[{"name":"empty","size":0},{"name":"unknown"}]}`,
+			}
+
+			o := &OCI{cfg: cfg, client: client}
+			files, err := o.List("", "")
+			require.NoError(t, err)
+			require.Equal(t, []storage.FileInfo{
+				{Name: "empty", NeedsStat: tc.sse.SseCustomerKey != ""},
+				{Name: "unknown", NeedsStat: true},
+			}, files)
+		})
+	}
+}
+
 func TestGetPartialObjectNotFoundIsGetObjError(t *testing.T) {
 	cfg := testConfig(testPrivateKey(t))
 	client, err := configureClient(cfg)
@@ -186,6 +215,7 @@ func (c *rangeTestHTTPClient) Do(req *http.Request) (*http.Response, error) {
 type statusTestHTTPClient struct {
 	status int
 	size   int64
+	body   string
 	header http.Header
 }
 
@@ -195,12 +225,15 @@ func (c *statusTestHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	if c.size > 0 {
 		header.Set("Content-Length", strconv.FormatInt(c.size, 10))
 	}
+	if c.body != "" {
+		header.Set("Content-Type", "application/json")
+	}
 
 	return &http.Response{
 		StatusCode: c.status,
 		Status:     strconv.Itoa(c.status),
 		Header:     header,
-		Body:       http.NoBody,
+		Body:       io.NopCloser(strings.NewReader(c.body)),
 		Request:    req,
 	}, nil
 }

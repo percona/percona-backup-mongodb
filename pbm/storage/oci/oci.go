@@ -352,6 +352,7 @@ func (o *OCI) List(prefix, suffix string) ([]storage.FileInfo, error) {
 
 	var files []storage.FileInfo
 	var start *string
+	usesCustomerKey := o.cfg.ServerSideEncryption.SseCustomerKey != ""
 	for {
 		res, err := o.client.ListObjects(context.Background(), objectstorage.ListObjectsRequest{
 			NamespaceName: common.String(o.cfg.Namespace),
@@ -383,7 +384,11 @@ func (o *OCI) List(prefix, suffix string) ([]storage.FileInfo, error) {
 			if obj.Size != nil {
 				size = *obj.Size
 			}
-			files = append(files, storage.FileInfo{Name: f, Size: size})
+			files = append(files, storage.FileInfo{
+				Name:      f,
+				Size:      size,
+				NeedsStat: obj.Size == nil || usesCustomerKey,
+			})
 		}
 
 		if res.NextStartWith == nil {

@@ -3,11 +3,13 @@ package storage
 import (
 	"fmt"
 	"io"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/percona/percona-backup-mongodb/pbm/defs"
 	"github.com/percona/percona-backup-mongodb/pbm/errors"
 )
 
@@ -163,6 +165,95 @@ func (sm *SplitMergeMiddleware) FileStat(name string) (FileInfo, error) {
 	return res, nil
 }
 
+type listedFileStats struct {
+	Storage
+	sizes map[string]int64
+}
+
+func (s listedFileStats) FileStat(name string) (FileInfo, error) {
+	size, ok := s.sizes[path.Clean(name)]
+	if !ok {
+		return s.Storage.FileStat(name)
+	}
+
+	info := FileInfo{Name: name, Size: size}
+	if size == 0 {
+		return info, ErrEmpty
+	}
+
+	return info, nil
+}
+
+// ListWithFileStats returns a list and a short-lived view that reuses listed sizes
+// for file stats, including individual split parts, when the listing can supply them.
+func (sm *SplitMergeMiddleware) ListWithFileStats(prefix, suffix string) ([]FileInfo, Storage, error) {
+	objects, err := sm.s.List(prefix, "")
+	if err != nil {
+		return nil, nil, errors.Wrap(err, "list files for mw list op")
+	}
+
+	return mergeListedFiles(objects, suffix), sm.withFileStats(prefix, objects), nil
+}
+
+func (sm *SplitMergeMiddleware) withFileStats(prefix string, objects []FileInfo) Storage {
+	keyPrefix := path.Join(prefix)
+	if keyPrefix != "" {
+		keyPrefix += "/"
+	}
+	var sizes map[string]int64
+	for _, obj := range objects {
+		// The root backup listing also includes the entire PITR timeline.
+		if obj.NeedsStat || (prefix == "" && strings.HasPrefix(obj.Name, defs.PITRfsPrefix+"/")) {
+			continue
+		}
+		if sizes == nil {
+			sizes = make(map[string]int64)
+		}
+		sizes[keyPrefix+obj.Name] = obj.Size
+	}
+	if sizes == nil {
+		return sm
+	}
+
+	view := *sm
+	view.s = listedFileStats{Storage: sm.s, sizes: sizes}
+	return &view
+}
+
+// ListForScan reuses the listing for sequential reads. Only potential split files
+// need a lookup table so FileStat can check the base and contiguous parts.
+func (sm *SplitMergeMiddleware) ListForScan(prefix string) ([]FileInfo, Storage, error) {
+	objects, err := sm.s.List(prefix, "")
+	if err != nil {
+		return nil, nil, errors.Wrap(err, "list files for scan")
+	}
+
+	// Parts can precede their base or have no base at all.
+	split := make(map[string]bool)
+	for _, obj := range objects {
+		if base := GetBasePart(obj.Name); base != obj.Name {
+			split[base] = true
+			split[obj.Name] = true
+		}
+	}
+
+	files := objects[:0]
+	var parts []FileInfo
+	for _, obj := range objects {
+		if obj.Size >= sm.maxObjSize || split[obj.Name] {
+			parts = append(parts, obj)
+			continue
+		}
+		files = append(files, obj)
+	}
+	for _, file := range mergeListedFiles(parts, "") {
+		file.NeedsStat = true
+		files = append(files, file)
+	}
+	slices.SortFunc(files, func(a, b FileInfo) int { return strings.Compare(a.Name, b.Name) })
+	return files, sm.withFileStats(prefix, parts), nil
+}
+
 // List returns a list of FileInfo for all files specified with prefix,
 // aggregating information for files split into pbm parts.
 // Result is sorted lexicographically by name.
@@ -179,6 +270,10 @@ func (sm *SplitMergeMiddleware) List(prefix, suffix string) ([]FileInfo, error) 
 		return nil, errors.Wrap(err, "list files for mw list op")
 	}
 
+	return mergeListedFiles(fi, suffix), nil
+}
+
+func mergeListedFiles(fi []FileInfo, suffix string) []FileInfo {
 	baseParts := map[string]int64{}
 	for _, f := range fi {
 		baseFile := GetBasePart(f.Name)
@@ -196,7 +291,7 @@ func (sm *SplitMergeMiddleware) List(prefix, suffix string) ([]FileInfo, error) 
 	}
 	slices.SortFunc(res, func(a, b FileInfo) int { return strings.Compare(a.Name, b.Name) })
 
-	return res, nil
+	return res
 }
 
 // Delete handles the deletion of a file, including all of its split parts.

@@ -297,7 +297,11 @@ func (fs *FS) List(prefix, suffix string) ([]storage.FileInfo, error) {
 			return nil
 		}
 		if strings.HasSuffix(f, suffix) {
-			files = append(files, storage.FileInfo{Name: f, Size: info.Size()})
+			files = append(files, storage.FileInfo{
+				Name:      f,
+				Size:      info.Size(),
+				NeedsStat: info.Mode()&os.ModeSymlink != 0,
+			})
 		}
 		return nil
 	})

@@ -148,7 +148,8 @@ func (b *Blob) List(prefix, suffix string) ([]storage.FileInfo, error) {
 				return files, errors.Errorf("blob returned nil Name for item %v", b)
 			}
 			var sz int64
-			if b.Properties.ContentLength != nil {
+			hasSize := b.Properties != nil && b.Properties.ContentLength != nil
+			if hasSize {
 				sz = *b.Properties.ContentLength
 			}
 			f := *b.Name
@@ -162,8 +163,9 @@ func (b *Blob) List(prefix, suffix string) ([]storage.FileInfo, error) {
 
 			if strings.HasSuffix(f, suffix) {
 				files = append(files, storage.FileInfo{
-					Name: f,
-					Size: sz,
+					Name:      f,
+					Size:      sz,
+					NeedsStat: !hasSize,
 				})
 			}
 		}
